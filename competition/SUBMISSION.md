@@ -5,13 +5,13 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: ft-inkling
-- Model: thinkingmachines/Inkling-2-Mini
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
+- Track: opt-gemma
+- Model: google/gemma-4-26B-A4B-it
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): gemma4-26b-a4b-sft-ep2
 - Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
 - Team lead: @medyas
-- Branch of the public fork that holds the final code: work
+- Branch of the public fork that holds the final code: opt-gemma
 
 ## What changed and why
 
