@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""The flex-sliding attention (sliding layers on FlexAttention, global layers on matmul attention within a memory
+"""The flex-sliding attention (sliding layers on FlexAttention, masked global layers on matmul attention within a memory
 budget) attends exactly as the SDPA model does on packed rows longer than the window.
 """
 
@@ -224,8 +224,8 @@ def test_global_layers_leave_matmul_past_the_budget():
 
 def test_global_logits_stay_fp32_at_gemma4_scale():
     """Gemma 4's global logits reach the tens (``scaling`` 1.0 over 512-wide RMS-normed heads), where bf16 rounding
-    moves an attention weight by percents. The matmul path must be as close to fp64 as mem-efficient SDPA, which keeps
-    fp32 logits."""
+    moves an attention weight by percents. The matmul path, which a masked call within the budget takes, must be as
+    close to fp64 as mem-efficient SDPA, which keeps fp32 logits."""
     seq, heads, kv_heads, dim = 1024, 16, 2, 512
     group = heads // kv_heads
     generator = torch.Generator(device="cuda").manual_seed(0)
@@ -250,15 +250,7 @@ def test_global_logits_stay_fp32_at_gemma4_scale():
             t.grad = None
         return errs
 
-    calls = []
-    matmul_path = _counting(sdpa_flex_sliding._matmul_global_attention, calls)
-    with patch.object(sdpa_flex_sliding, "_matmul_global_attention", matmul_path):
-        matmul = errors(
-            sdpa_flex_sliding.flex_sliding_attention(
-                causal_attention(heads, kv_heads, dim), q, k, v, None, scaling=1.0
-            )[0]
-        )
-    assert calls == [1], "the call must take the matmul path"
+    matmul = errors(sdpa_flex_sliding._matmul_global_attention(q, k, v, causal[None, None], 1.0, True))
     with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
         sdpa = errors(
             torch.nn.functional.scaled_dot_product_attention(
@@ -344,8 +336,8 @@ def test_global_score_gemm_follows_autocast():
 
     with patch.object(sdpa_flex_sliding._Fp32ScoreMatmul, "apply", spy):
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            sdpa_flex_sliding.flex_sliding_attention(causal_attention(4, 2, 512), q, k, k, None, scaling=1.0)
-        sdpa_flex_sliding.flex_sliding_attention(causal_attention(4, 2, 512), q, k, k, None, scaling=1.0)
+            sdpa_flex_sliding._matmul_global_attention(q, k, k, None, 1.0, True)
+        sdpa_flex_sliding._matmul_global_attention(q, k, k, None, 1.0, True)
     assert seen == [{torch.bfloat16}, {torch.float32}], seen
 
 

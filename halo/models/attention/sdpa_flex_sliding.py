@@ -1,5 +1,6 @@
 """The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention, wide-head global layers on
-matmul attention or, on packed rows past its budget, mem-efficient attention per document; the rest on ``sdpa``."""
+tiled causal matmul attention where they attend causally, otherwise on matmul attention or, on packed rows past its
+budget, mem-efficient attention per document; the rest on ``sdpa``."""
 
 from __future__ import annotations
 
@@ -14,6 +15,11 @@ from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
+from halo.models.attention.causal_matmul import (
+    causal_matmul_attention,
+    supports_causal_matmul,
+    warm_causal_matmul_kernels,
+)
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
 from halo.models.attention.selection import (
@@ -33,7 +39,7 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 
 # Saved for backward per score: the fp32 softmax output and the 16-bit weights.
 _SAVED_BYTES_PER_SCORE = 6
-# 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
+# 16 heads at 4,096 tokens per row; past it a masked global layer moves to mem-efficient attention.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
@@ -347,6 +353,24 @@ def _varlen_causal_attention(
     return out.view(batch, seq, heads, dim)
 
 
+def _attends_causally(
+    query: torch.Tensor, key: torch.Tensor, attention_mask: torch.Tensor | None, is_causal: bool
+) -> bool:
+    """A causal call with no mask, or a mask allowing each query exactly the keys of its row up to itself (one
+    unpadded document per row, read once per mask tensor)."""
+    if attention_mask is None:
+        return is_causal
+    if attention_mask.shape != (query.shape[0], 1, query.shape[-2], key.shape[-2]):
+        return False
+    documents = causal_documents(attention_mask)
+    return documents is not None and documents[0].numel() == query.shape[0] + 1
+
+
+def _uses_mem_efficient_sdpa_only(head_dim: int) -> bool:
+    """Whether SDPA would run a causal call at this head width on its mem-efficient kernel alone."""
+    return head_dim > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled()
+
+
 def _flex_widths(head_dim: int, v_head_dim: int) -> bool:
     return min(head_dim, v_head_dim) >= FLEX_MIN_HEAD_DIM and head_dim <= FLASH_MAX_HEAD_DIM
 
@@ -419,8 +443,9 @@ def flex_sliding_attention(
     is_causal: bool | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
-    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
+    """Mem-efficient-only global calls attending causally (no mask, or one exactly causal per row) on tiled causal
+    matmul attention and the others within the budget on matmul attention, masked causal calls on FlexAttention,
+    wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -434,15 +459,18 @@ def flex_sliding_attention(
         eligible
         and sliding_window is None
         and query.shape[-1] == value.shape[-1]
-        # SDPA would run this head on its mem-efficient kernel alone.
-        and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
+        and _uses_mem_efficient_sdpa_only(query.shape[-1])
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    causal = module.is_causal if is_causal is None else is_causal
+    if mem_efficient_only and _attends_causally(query, key, attention_mask, causal):
+        cast = to_autocast_dtype(query, key, value)
+        if supports_causal_matmul(*cast):
+            return causal_matmul_attention(*cast, scale), None
     if (
         mem_efficient_only
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
     ):
-        causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)
@@ -463,8 +491,9 @@ def register_flex_sliding_attention() -> str:
         ALL_MASK_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, sdpa_mask)
         logger.info(
             f"Registered attention '{SDPA_FLEX_SLIDING}': masked causal layers (sliding windows, packed "
-            "documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on matmul "
-            "attention or, on packed rows past its budget, per-document mem-efficient attention, the rest on SDPA."
+            "documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on tiled causal "
+            "matmul attention where they attend causally, otherwise on matmul attention or, on packed rows past "
+            "its budget, per-document mem-efficient attention, the rest on SDPA."
         )
     return SDPA_FLEX_SLIDING
 
@@ -501,14 +530,29 @@ def flex_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
     return {call for call in attention_calls(model) if _flex_runs(call)}
 
 
+def _warm_global_layer_kernels(model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None) -> None:
+    """The tiled causal matmul kernels, where a global call SDPA runs on mem-efficient alone reaches them on CUDA."""
+    if device is None:
+        if not torch.cuda.is_available():
+            return
+        device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    if device.type == "cuda" and any(
+        call.window is None and call.head_dim == call.v_head_dim and _uses_mem_efficient_sdpa_only(call.head_dim)
+        for call in attention_calls(model)
+    ):
+        warm_causal_matmul_kernels(dtype=dtype, device=device)
+
+
 def warm_flex_sliding_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the training and forward-only graphs of each masked call, so no rank compiles one mid-run, and record
-    the deterministic mode they compiled under. Rank-local; the caller fences it."""
+    """Compile the training and forward-only graphs of each masked call and the tiled causal matmul kernels a
+    mem-efficient-only global call reaches, so no rank compiles one mid-run, and record the deterministic mode the
+    graphs compiled under. Rank-local; the caller fences it."""
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
+    _warm_global_layer_kernels(model, dtype=dtype, device=device)
     calls = flex_attention_calls(model)
     if not calls:  # no graph for a later mode to miss
         return
