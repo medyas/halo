@@ -34,6 +34,21 @@ Under `none` nothing is stamped, but `output_router_logits: true` in `model_init
 
 The router's top-k field is spelled `top_k_experts` (not `num_experts_per_tok`) and lives on the text sub-config, along with `num_experts`. Halo's shared detection reads both, so `moe/*` metrics and the S-MFU sparsity factor use the real top-k.
 
+## Fused head norms and rotary
+
+Each attention layer normalizes its query and key heads (`q_norm`, `k_norm`, fp32 with a weight), rotates them, normalizes its values without a weight, and transposes all three head-major. Upstream runs that chain as some twenty elementwise kernels per layer, each reading and writing the projection again.
+
+`apply_gemma4_patches` (`halo/models/families/gemma4.py`) replaces `Gemma4TextAttention.forward` through `patch_layer_forward` with a copy that hands each projection to one Triton kernel per direction (`halo/kernels/head_norm_rotary.py`):
+
+- The kernel reads the projection once, normalizes in fp32 in Gemma's order (`(mean(x²) + eps)^-0.5`, times the weight in fp32), rotates, rounds once and writes the `[B, H, S, D]` layout attention consumes, contiguous. A global layer's keys-as-values (`attention_k_eq_v`) come out of the same read: rotated keys and weightless-normed values.
+- The partial rotary of the global layers runs exactly: the identity half of the table (cos 1, sin 0) is applied, not skipped.
+- The backward recomputes the norm from the saved projection, rotates the gradient back, and writes the input gradient in one pass; each program writes its own fp32 row of the weight gradient, summed after, so a run repeats bit for bit.
+- Sizes and strides are runtime arguments, so one compile per head width, dtype and flag set serves every batch and length. `finalize_loaded_model` compiles the forward and backward variants of every layer layout at load.
+
+The replacement keeps upstream's KV-shared, cache and `store_full_length_kv` branches; a tensor off CUDA, or in fp64, runs upstream's forward. A changed upstream signature raises at load. `HALO_GEMMA4_HEAD_NORM_ROTARY=0` leaves upstream's forward ([Configuration Reference](../reference/configuration-reference.md#environment-variables)).
+
+The kernel rounds once where upstream rounds after the norm and again after the rotary, so its output and input gradient sit closer to an fp64 reference than upstream's (`tests/gpu/kernels/test_head_norm_rotary.py` holds it to no worse). On one H200 at 4,096 tokens, batch 1, the q/k/v chain's forward and backward kernels take about 0.18 ms per layer against 1.2 ms unfused.
+
 ## Why TP and CP aren't supported
 
 Gemma 4 attention uses two patterns that need bespoke wrappers:
