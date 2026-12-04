@@ -134,6 +134,8 @@ class _CausalMatmulAttention(torch.autograd.Function):
                 bmm_fp32(d_scores.transpose(1, 2), q, out=d_key[:, :keys])
             if needs_value:
                 bmm_fp32(probs.transpose(1, 2), upstream, out=d_value[:, :keys])
+            # Before the next tile's scores exist, not after.
+            del probs, d_scores
         return (
             d_query,
             None if d_key is None else d_key.view(key.shape)[:, :, :seq].to(key.dtype),
