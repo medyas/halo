@@ -57,6 +57,8 @@ _WARMED = (
     rms_norm_weight_grad._weight_grad_kernel,
     sandwich_norms._attention_residual_forward_kernel,
     sandwich_norms._feed_forward_residual_backward_kernel,
+    sandwich_norms._router_input_forward_kernel,
+    sandwich_norms._router_input_backward_kernel,
     score_softmax._softmax_forward_kernel,
     score_softmax._softmax_backward_kernel,
     softcapped_cross_entropy._softcapped_ce_forward_kernel,

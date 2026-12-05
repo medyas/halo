@@ -1,8 +1,8 @@
 """Triton kernels for the sandwich RMSNorms around a Gemma 4 MoE decoder layer's residual adds, bit for bit what torch's
 fused ``F.rms_norm`` in Gemma's casting and upstream's adds compute: after attention, the post-attention norm, the
-residual add and the two pre-feed-forward norms in one read; after the feed-forward, its three post norms, the sum of
-the dense and expert branches, the residual add and the layer scalar. Each row reduction keeps torch's thread order,
-each gradient sum autograd's, and the weight gradients are torch's own kernel. One compile per width and dtype."""
+residual add and the two pre-feed-forward norms in one read; after the feed-forward, its three post norms, the branch
+sum, the residual add and the layer scalar; and the router's weightless norm, scale and scalar. Each row reduction keeps
+torch's thread order, each gradient sum autograd's, with one compile per width and dtype."""
 
 from __future__ import annotations
 
@@ -97,6 +97,15 @@ def _input_grad(grad, weight, x, rstd, stats, inv_width, WIDTH: tl.constexpr):
     product into the subtraction."""
     rstd = rstd[:, None, None]
     return tl.fma(WIDTH * weight, grad, -((x * rstd) * stats[:, None, None])) * (inv_width * rstd)
+
+
+@triton.jit
+def _weightless_input_grad(grad, x, rstd, stats, inv_width, WIDTH: tl.constexpr):
+    """torch's input gradient of a weightless RMSNorm, ``(N * dy - x * rstd * stats) * (1 / N) * rstd``, the first
+    product contracted into the subtraction. A multiply negates the subtrahend: Triton's unary minus is ``0 - x``,
+    which turns ``-0.0`` positive."""
+    rstd = rstd[:, None, None]
+    return tl.fma(WIDTH * 1.0, grad, ((x * rstd) * stats[:, None, None]) * -1.0) * (inv_width * rstd)
 
 
 @triton.jit
@@ -331,6 +340,63 @@ def _feed_forward_residual_backward_kernel(
         tl.store(experts_grad_ptr + offsets, experts_grad.to(dtype), mask=mask)
 
 
+@triton.jit(do_not_specialize=["rows_total"])
+def _router_input_forward_kernel(
+    x_ptr, scale_ptr, out_ptr, rstd_ptr, rows_total, eps, scalar,
+    WIDTH: tl.constexpr, CHUNKS: tl.constexpr, ROWS: tl.constexpr,
+):  # fmt: skip
+    # The weightless norm, the scale's product and the scalar's each round to x's dtype, as upstream's three ops do.
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    dtype = out_ptr.dtype.element_ty
+    acc = tl.zeros((ROWS, 128), dtype=tl.float32)
+    for k in tl.static_range(CHUNKS):
+        offsets, mask, _cols = _chunk(rows, k, rows_total, WIDTH)
+        x = _load(x_ptr, offsets, mask)
+        acc = _chain(acc, x, x, ROWS)
+    rstd = _rstd(acc, eps, WIDTH, ROWS)
+    for k in tl.static_range(CHUNKS):
+        offsets, mask, cols = _chunk(rows, k, rows_total, WIDTH)
+        normed = _rounded(rstd[:, None, None] * _load(x_ptr, offsets, mask), dtype)
+        scaled = _rounded(normed * _load(scale_ptr, cols, cols < WIDTH), dtype)
+        tl.store(out_ptr + offsets, (scaled * scalar).to(dtype), mask=mask)
+    tl.store(rstd_ptr + rows, rstd, mask=rows < rows_total)
+
+
+@triton.jit
+def _router_input_grads(grad_ptr, scale_ptr, offsets, mask, cols, scalar, dtype: tl.constexpr, WIDTH: tl.constexpr):
+    """Autograd's gradients through the scalar and then the scale, each rounded: the scale product's left factor's and
+    the norm output's."""
+    scaled_grad = _rounded(_load(grad_ptr, offsets, mask) * scalar, dtype)
+    return scaled_grad, _rounded(scaled_grad * _load(scale_ptr, cols, cols < WIDTH), dtype)
+
+
+@triton.jit(do_not_specialize=["rows_total"])
+def _router_input_backward_kernel(
+    grad_ptr, x_ptr, scale_ptr, rstd_ptr, dx_ptr, scale_terms_ptr, rows_total, scalar,
+    WIDTH: tl.constexpr, CHUNKS: tl.constexpr, ROWS: tl.constexpr, SCALE_GRAD: tl.constexpr,
+):  # fmt: skip
+    # SCALE_GRAD writes each row's rounded scale-gradient terms for autograd's own reduction over the rows.
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    dtype = dx_ptr.dtype.element_ty
+    rstd = tl.load(rstd_ptr + rows, mask=rows < rows_total, other=1.0)
+    acc = tl.zeros((ROWS, 128), dtype=tl.float32)
+    for k in tl.static_range(CHUNKS):
+        offsets, mask, cols = _chunk(rows, k, rows_total, WIDTH)
+        scaled_grad, normed_grad = _router_input_grads(grad_ptr, scale_ptr, offsets, mask, cols, scalar, dtype, WIDTH)
+        x = _load(x_ptr, offsets, mask)
+        if SCALE_GRAD:
+            normed = _rounded(rstd[:, None, None] * x, dtype)
+            tl.store(scale_terms_ptr + offsets, (scaled_grad * normed).to(dtype), mask=mask)
+        acc = _stats(acc, normed_grad, 1.0, x, rstd, ROWS)
+    stats = _block_sum(acc, ROWS)
+    inv_width = tl.math.div_rn(tl.full((ROWS,), 1.0, tl.float32), tl.full((ROWS,), WIDTH, tl.float32))[:, None, None]
+    for k in tl.static_range(CHUNKS):
+        offsets, mask, cols = _chunk(rows, k, rows_total, WIDTH)
+        _scaled_grad, normed_grad = _router_input_grads(grad_ptr, scale_ptr, offsets, mask, cols, scalar, dtype, WIDTH)
+        dx = _weightless_input_grad(normed_grad, _load(x_ptr, offsets, mask), rstd, stats, inv_width, WIDTH)
+        tl.store(dx_ptr + offsets, dx.to(dtype), mask=mask)
+
+
 def is_vectorizable(tensor: torch.Tensor) -> bool:
     """Whether torch's fused RMSNorm would take its vectorized kernel, the one these reproduce, on ``tensor``'s rows: it
     reads a contiguous copy of a strided input."""
@@ -344,10 +410,10 @@ def _specialized(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if tensor.data_ptr() % _SPECIALIZED_ALIGNMENT == 0 else tensor.clone()
 
 
-def _launch(kernel, rows: int, width: int, *args) -> None:
+def _launch(kernel, rows: int, width: int, *args, **flags) -> None:
     kernel[(rows,)](
         *args, WIDTH=width, CHUNKS=triton.cdiv(width, _ROW_THREADS * _THREAD_ELEMENTS), ROWS=1,
-        num_warps=_NUM_WARPS, enable_fp_fusion=False,
+        num_warps=_NUM_WARPS, enable_fp_fusion=False, **flags,
     )  # fmt: skip
 
 
@@ -448,6 +514,36 @@ class _FeedForwardResidualNorms(torch.autograd.Function):
         )  # fmt: skip
 
 
+class _RouterInputNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, scale, scalar, eps):
+        _require_vectorizable(x, scale)
+        width = x.shape[-1]
+        rows = x.numel() // width
+        x, scale = _specialized(x), _specialized(scale)
+        out = torch.empty_like(x)
+        rstd = torch.empty(rows, device=x.device, dtype=torch.float32)
+        _launch(_router_input_forward_kernel, rows, width, x, scale, out, rstd, rows, eps, scalar)
+        ctx.save_for_backward(x, scale, rstd)
+        ctx.scalar = scalar
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        x, scale, rstd = ctx.saved_tensors
+        width = x.shape[-1]
+        rows = x.numel() // width
+        scale_grad = ctx.needs_input_grad[1]
+        dx = torch.empty_like(x)
+        scale_terms = torch.empty_like(x) if scale_grad else dx
+        _launch(
+            _router_input_backward_kernel, rows, width, _specialized(grad), x, scale, rstd, dx, scale_terms, rows,
+            ctx.scalar, SCALE_GRAD=scale_grad,
+        )  # fmt: skip
+        return dx, scale_terms.sum_to_size(scale.shape) if scale_grad else None, None, None
+
+
 def attention_residual_norms(
     attention: torch.Tensor,
     residual: torch.Tensor,
@@ -475,6 +571,13 @@ def feed_forward_residual_norms(
     return _FeedForwardResidualNorms.apply(dense, experts, residual, *weights, layer_scalar, *eps)
 
 
+def router_input_norm(x: torch.Tensor, scale: torch.Tensor, scalar: float, eps: float) -> torch.Tensor:
+    """``F.rms_norm(x, (width,), None, eps) * scale * scalar`` as upstream's Gemma 4 router computes it on torch's
+    fused norm, each op rounded to ``x``'s dtype; ``scale`` is a ``[width]`` tensor in that dtype. The scale's gradient
+    is autograd's own row sum of the rounded per-element products."""
+    return _RouterInputNorm.apply(x, scale, scalar, eps)
+
+
 def warm_sandwich_norm_kernels(device: torch.device, dtype: torch.dtype, width: int) -> None:
     """Compile both directions of both kernels at ``width`` in ``dtype`` and load the torch backward kernels they call,
     so no step compiles or loads one. Rank-local."""
@@ -486,3 +589,13 @@ def warm_sandwich_norm_kernels(device: torch.device, dtype: torch.dtype, width: 
     out = feed_forward_residual_norms(rows, rows.view(2, width), rows, weights, (1e-6,) * 3, scalar)
     torch.autograd.grad(out, (rows, *weights), torch.ones_like(out))
     warm_rms_norm_weight_grad(device, dtype, dtype, width)
+
+
+def warm_router_input_norm_kernels(device: torch.device, dtype: torch.dtype, width: int) -> None:
+    """Compile the router input norm at ``width`` in ``dtype`` and its backward with and without the scale's gradient.
+    Rank-local."""
+    rows = torch.zeros(1, 2, width, device=device, dtype=dtype, requires_grad=True)
+    for scale_grad in (True, False):
+        scale = torch.ones(width, device=device, dtype=dtype, requires_grad=scale_grad)
+        out = router_input_norm(rows, scale, 1.0, 1e-6)
+        torch.autograd.grad(out, (rows, scale) if scale_grad else (rows,), torch.ones_like(out))

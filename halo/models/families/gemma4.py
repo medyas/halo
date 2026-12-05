@@ -1,8 +1,8 @@
 """Gemma 4's text attention (per-head q/k/v RMSNorms and rotary), its MoE decoder layer's sandwich norms and residual
-adds, and its router's per-expert scale on fused kernels, bit for bit what upstream computes over torch's fused RMSNorm.
-An input off CUDA or in fp64, a norm off torch's fused RMSNorm, a weight left sharded, or a form the load-time self-check
-finds off upstream's bits runs upstream's own ops; ``HALO_GEMMA4_HEAD_NORM_ROTARY=0``, ``HALO_GEMMA4_SANDWICH_NORMS=0``
-and ``HALO_GEMMA4_ROUTER_KERNELS=0`` leave upstream's."""
+adds, and its router's input norm and per-expert scale on fused kernels, bit for bit what upstream computes. An input off
+CUDA or in fp64, a norm off torch's fused RMSNorm, a sharded weight, or a form the load-time self-check finds off
+upstream's bits runs upstream's own ops; ``HALO_GEMMA4_HEAD_NORM_ROTARY=0``, ``HALO_GEMMA4_SANDWICH_NORMS=0`` and
+``HALO_GEMMA4_ROUTER_KERNELS=0`` leave upstream's."""
 
 import functools
 import logging
@@ -22,10 +22,13 @@ from halo.kernels.head_norm_rotary import (
     warm_head_norm_rotary_kernels,
 )
 from halo.kernels.index_gather import index_gather, warm_index_gather
+from halo.kernels.raw_bits import same_bits
 from halo.kernels.sandwich_norms import (
     attention_residual_norms,
     feed_forward_residual_norms,
     is_vectorizable,
+    router_input_norm,
+    warm_router_input_norm_kernels,
     warm_sandwich_norm_kernels,
 )
 from halo.log import warn_once
@@ -74,6 +77,7 @@ _FEED_FORWARD_NORMS = ("post_feedforward_layernorm_1", "post_feedforward_layerno
 _SANDWICH_NORMS = _ATTENTION_NORMS + _FEED_FORWARD_NORMS
 _UPSTREAM_ROUTER_PARAMETERS = ("self", "hidden_states")
 _ROUTER_PATCHED_ATTR = "_halo_router_kernels"
+_ROUTER_MISMATCH_ATTR = "_halo_router_input_mismatch"
 _attention_side_norms = operator.attrgetter(*_ATTENTION_NORMS)
 _feed_forward_side_norms = operator.attrgetter(*_FEED_FORWARD_NORMS)
 # On a layer: its _NormVerdict, which reads nothing a step changes.
@@ -565,11 +569,58 @@ def warm_gemma4_sandwich_norm_kernels(model: nn.Module) -> None:
     _route_sandwich_mismatches_upstream(forms)
 
 
+def _router_input_arithmetic_refusal(router: nn.Module) -> str | None:
+    """Why the router input kernel's arithmetic is not ``router``'s norm's, or ``None``."""
+    norm = router.norm
+    if getattr(norm, "native_rms_casting_mode", None) is None or norm.with_scale:
+        return (
+            f"router.norm runs {type(norm).__name__}'s own arithmetic, not torch's fused weightless RMSNorm "
+            "(use_liger_kernel), which the router input kernel reproduces bit for bit"
+        )
+    return None
+
+
+def _router_input_refusal(router: nn.Module, hidden_states: torch.Tensor) -> str | None:
+    """Why the router input kernel cannot stand in for ``router``'s norm, scale and scalar on ``hidden_states`` bit for
+    bit, or ``None``."""
+    refusal = getattr(router, _ROUTER_MISMATCH_ATTR, None) or _router_input_arithmetic_refusal(router)
+    if refusal is not None:
+        return refusal
+    device, dtype, width = hidden_states.device, hidden_states.dtype, hidden_states.shape[-1]
+    if torch.is_autocast_enabled(device.type):
+        return (
+            "autocast is on, under which upstream's router norm and scale mix dtypes the router input kernel does not"
+        )
+    scale = router.scale
+    # By exact type: a DTensor shard is a subclass, and FSDP2 leaves one outside its unit's forward.
+    if type(scale) is not nn.Parameter:
+        return f"router.scale is a {type(scale).__name__}, not a plain Parameter"
+    if scale.shape != (width,) or scale.dtype != dtype or scale.device != device:
+        return (
+            f"router.scale is {scale.dtype} [{', '.join(map(str, scale.shape))}] on {scale.device}, not the hidden "
+            f"states' {dtype} [{width}] on {device}"
+        )
+    if not is_vectorizable(hidden_states):
+        return "the router's input is misaligned, which torch's fused norm reads with its unvectorized kernel"
+    return None
+
+
 def _router_forward(self, hidden_states):
-    """``Gemma4TextRouter.forward`` (transformers ~5.24) with the per-expert scale gathered by :func:`index_gather`, whose
-    backward sums each expert's gradient as torch's does, on a program per expert."""
-    hidden_states = self.norm(hidden_states)
-    hidden_states = hidden_states * self.scale * self.scalar_root_size
+    """``Gemma4TextRouter.forward`` (transformers ~5.24) with the norm, scale and scalar on the router input kernel and
+    the per-expert scale gathered by :func:`index_gather`, whose backward sums each expert's gradient as torch's does,
+    on a program per expert."""
+    refusal = "off CUDA or in fp64"
+    if hidden_states.is_cuda and hidden_states.dtype != torch.float64:
+        refusal = _router_input_refusal(self, hidden_states)
+        if refusal is not None:
+            warn_once(
+                logger, _refusals_logged, refusal, "Gemma4TextRouter runs upstream's norm and scale where %s", refusal
+            )
+    if refusal is None:
+        hidden_states = router_input_norm(hidden_states, self.scale, self.scalar_root_size, self.norm.eps)
+    else:
+        hidden_states = self.norm(hidden_states)
+        hidden_states = hidden_states * self.scale * self.scalar_root_size
     expert_scores = self.proj(hidden_states)
     router_probabilities = nn.functional.softmax(expert_scores, dim=-1, dtype=torch.float32)
     top_k_weights, top_k_index = torch.topk(router_probabilities, k=self.config.top_k_experts, dim=-1)
@@ -578,16 +629,59 @@ def _router_forward(self, hidden_states):
     return router_probabilities, top_k_weights, top_k_index
 
 
+def _router_input_mismatch(router: nn.Module, device: torch.device, dtype: torch.dtype) -> str | None:
+    """The first stage (output, input gradient, scale gradient) where the router input kernel's raw bits differ from
+    upstream's ops over ``router``'s norm on a seeded probe in ``dtype``, or ``None``. Rows of zeros, of zero gradient
+    and, where ``dtype`` reaches it, of squares past fp32 hold every signed zero to torch's."""
+    generator = torch.Generator().manual_seed(0)
+    width = router.hidden_size
+    x = 3 * torch.randn(1, 37, width, generator=generator)
+    x[0, 5] = 0.0
+    if torch.finfo(dtype).max > 1e30:
+        x[0, 9] *= 1e30
+    grad = 1e-3 * torch.randn(1, 37, width, generator=generator)
+    grad[0, 3], grad[0, 7] = -0.0, 0.0
+    x = x.to(device=device, dtype=dtype).requires_grad_()
+    scale = (1 + 0.1 * torch.randn(width, generator=generator)).to(device=device, dtype=dtype).requires_grad_()
+    grad = grad.to(device=device, dtype=dtype)
+    fused = router_input_norm(x, scale, router.scalar_root_size, router.norm.eps)
+    stock = _stock_norm(router.norm, None)(x) * scale * router.scalar_root_size
+    got = (fused, *torch.autograd.grad(fused, (x, scale), grad))
+    want = (stock, *torch.autograd.grad(stock, (x, scale), grad))
+    for stage, a, b in zip(("output", "input gradient", "scale gradient"), got, want, strict=True):
+        if not same_bits(a, b):
+            return stage
+    return None
+
+
 def warm_gemma4_router_kernels(model: nn.Module) -> None:
-    """Compile the per-expert scale's gather backward for each CUDA router of ``model``, at every compute dtype of its
-    scale, and hold it to torch's bits. Rank-local, no collective, as the head-norm self-check."""
-    forms = set()
+    """Compile the router input kernel and the per-expert scale's gather backward for each CUDA router of ``model``, at
+    every compute dtype of its parameters, and hold both to upstream's bits; a router input form that differs sends its
+    routers to upstream's norm and scale with a warning. Rank-local, no collective, as the head-norm self-check."""
+    gathers, inputs = set(), {}
     for module in model.modules():
         if isinstance(module, gemma4_modeling.Gemma4TextRouter) and module.per_expert_scale.device.type == "cuda":
             scale = module.per_expert_scale
-            forms.update((scale.device, dtype, scale.numel()) for dtype in _compute_dtypes(scale.dtype))
-    for device, dtype, entries in sorted(forms, key=str):
+            gathers.update((scale.device, dtype, scale.numel()) for dtype in _compute_dtypes(scale.dtype))
+            if _router_input_arithmetic_refusal(module) is None:
+                for dtype in _compute_dtypes(module.scale.dtype):
+                    inputs.setdefault((module.scale.device, dtype, module.hidden_size), []).append(module)
+    for device, dtype, entries in sorted(gathers, key=str):
         warm_index_gather(device, dtype, entries)
+    for (device, dtype, width), routers in sorted(inputs.items(), key=lambda item: str(item[0])):
+        warm_router_input_norm_kernels(device, dtype, width)
+        stage = _router_input_mismatch(routers[0], device, dtype)
+        if stage is None:
+            continue
+        reason = f"the router input kernel's {stage} differs from upstream's on {device} in {dtype} at width {width}"
+        logger.warning(
+            "Gemma4TextRouter runs upstream's norm and scale on the %d routers of this form: %s. Training proceeds bit "
+            "for bit with upstream on them, without the kernel's speed.",
+            len(routers),
+            reason,
+        )
+        for router in routers:
+            setattr(router, _ROUTER_MISMATCH_ATTR, reason)
 
 
 def _install_head_norm_rotary() -> None:
@@ -653,7 +747,7 @@ def _install_router_kernels() -> None:
     patch_layer_forward(router, _router_forward)
     register_kernel_warmup(warm_gemma4_router_kernels)
     if is_global_main_process():
-        logger.info("Patched Gemma4TextRouter.forward onto the per-expert scale's gather kernel")
+        logger.info("Patched Gemma4TextRouter.forward onto the router input and per-expert scale gather kernels")
 
 
 def apply_gemma4_patches() -> None:

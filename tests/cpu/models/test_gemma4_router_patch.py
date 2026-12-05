@@ -3,7 +3,9 @@
 upstream's bit for bit with the per-expert scale's gather on torch's indexing or on the kernel's autograd node, the
 gather takes that node only on a form the self-check admitted and on a plain tensor, and the warm-up admits exactly the
 forms its self-check passes, at every compute dtype of each router's scale, and launches a binary per sort size class.
-The kernel's numerics are the GPU suite's."""
+The router input kernel takes only a router on torch's fused weightless norm with a plain scale in the input's dtype,
+off autocast, on aligned rows, and the warm-up checks each of its forms and sends a form that differs upstream. The
+kernels' numerics are the GPU suite's."""
 
 import logging
 from types import SimpleNamespace
@@ -17,6 +19,8 @@ from transformers import Gemma4TextConfig
 from halo.kernels import index_gather as ig
 from halo.kernels.index_gather import index_gather, warm_index_gather
 from halo.kernels.raw_bits import same_bits
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.families import gemma4
 from halo.models.families.gemma4 import _ROUTER_PATCHED_ATTR, UPSTREAM_ROUTER_FORWARD, apply_gemma4_patches
@@ -26,6 +30,7 @@ _ROUTER = gemma4_modeling.Gemma4TextRouter
 _CPU = torch.device("cpu")
 _BF16 = torch.bfloat16
 _EXPERTS = 16
+_LIGER_SPEC = next(spec for spec in LIGER_FAMILY_SPECS if "gemma4_text" in spec.model_types)
 
 
 @pytest.fixture(autouse=True)
@@ -156,9 +161,10 @@ def test_the_warm_up_launches_a_binary_per_sort_size_class_and_admits(monkeypatc
 
 
 def _placed(router: torch.nn.Module, device: torch.device) -> torch.nn.Module:
-    """``router`` with its per-expert scale reporting ``device``, which the warm-up reads and never touches."""
-    scale = router._parameters.pop("per_expert_scale")
-    router.__dict__["per_expert_scale"] = SimpleNamespace(device=device, dtype=scale.dtype, numel=scale.numel)
+    """``router`` with its scales reporting ``device``, which the warm-up reads and never touches."""
+    for name in ("scale", "per_expert_scale"):
+        scale = router._parameters.pop(name)
+        router.__dict__[name] = SimpleNamespace(device=device, dtype=scale.dtype, numel=scale.numel)
     return router
 
 
@@ -174,6 +180,61 @@ def test_the_warm_up_reaches_every_compute_dtype_of_each_router(monkeypatch):
     assert sorted(warmed, key=str) == sorted(
         [(cuda, torch.float32, _EXPERTS), (cuda, _BF16, _EXPERTS), (cuda, torch.float16, _EXPERTS)], key=str
     )
+
+
+def _native(router: torch.nn.Module) -> torch.nn.Module:
+    apply_fused_modules_to_model(router, _LIGER_SPEC, {"rms_norm": True})
+    return router
+
+
+class _SubclassParameter(torch.nn.Parameter):
+    pass
+
+
+def test_the_router_input_kernel_takes_only_routers_it_matches():
+    router = _native(_router(_BF16))
+    hidden = torch.zeros(8, 64, dtype=_BF16)
+    assert gemma4._router_input_refusal(router, hidden) is None
+    assert "own arithmetic" in gemma4._router_input_refusal(_router(_BF16), hidden)
+    with torch.autocast("cpu", dtype=_BF16):
+        assert "autocast" in gemma4._router_input_refusal(router, hidden)
+    assert "not the hidden states'" in gemma4._router_input_refusal(router, hidden.float())
+    misaligned = torch.zeros(8 * 64 + 1, dtype=_BF16)[1:].view(8, 64)
+    assert "misaligned" in gemma4._router_input_refusal(router, misaligned)
+    subclass = _native(_router(_BF16))
+    subclass.scale = _SubclassParameter(torch.ones(64, dtype=_BF16))
+    assert "_SubclassParameter" in gemma4._router_input_refusal(subclass, hidden)
+    setattr(router, gemma4._ROUTER_MISMATCH_ATTR, "the kernel differs")
+    assert gemma4._router_input_refusal(router, hidden) == "the kernel differs"
+
+
+def test_the_warm_up_checks_each_router_input_form_and_sends_a_mismatch_upstream(monkeypatch, caplog):
+    """Each compute dtype of each native router's scale is compiled and probed once; a router off torch's fused norm
+    is left out; every router reaching a form that differs is marked."""
+    cuda = torch.device("cuda", 0)
+    compiled, probed = [], []
+    monkeypatch.setattr(gemma4, "warm_index_gather", lambda *form: None)
+    monkeypatch.setattr(gemma4, "warm_router_input_norm_kernels", lambda *form: compiled.append(form))
+
+    def mismatch(router, device, dtype):
+        probed.append((device, dtype))
+        return "output" if dtype == torch.float16 else None
+
+    monkeypatch.setattr(gemma4, "_router_input_mismatch", mismatch)
+    full, half, plain = (
+        _placed(_native(_router(torch.float32)), cuda),
+        _placed(_native(_router(torch.float16)), cuda),
+        _placed(_router(torch.float32), cuda),
+    )
+    with caplog.at_level(logging.WARNING, logger=gemma4.__name__):
+        gemma4.warm_gemma4_router_kernels(torch.nn.ModuleList([full, half, plain]))
+    forms = {(cuda, dtype, 64) for dtype in (torch.float32, _BF16, torch.float16)}
+    assert sorted(compiled, key=str) == sorted(forms, key=str)
+    assert sorted(probed, key=str) == sorted(((d, t) for d, t, _ in forms), key=str)
+    assert getattr(full, gemma4._ROUTER_MISMATCH_ATTR) == getattr(half, gemma4._ROUTER_MISMATCH_ATTR)
+    assert "output differs from upstream's" in getattr(half, gemma4._ROUTER_MISMATCH_ATTR)
+    assert not hasattr(plain, gemma4._ROUTER_MISMATCH_ATTR)
+    assert "on the 2 routers of this form" in caplog.text
 
 
 if __name__ == "__main__":

@@ -95,8 +95,8 @@ the default.
     attention and feed-forward of Gemma 4's MoE layers.
   - `HALO_NORM_WEIGHT_GRAD_KERNEL=0`: the norm weight gradients under those two
     Gemma 4 kernels, which go back to torch's own kernel.
-  - `HALO_GEMMA4_ROUTER_KERNELS=0`: the gradient of Gemma 4's per-expert router
-    scale.
+  - `HALO_GEMMA4_ROUTER_KERNELS=0`: the input norm and the per-expert scale of
+    Gemma 4's router.
   - `HALO_SOFTCAPPED_HEAD=0`: the fused cross-entropy of Gemma 4's softcapped
     head.
   - `HALO_FUSED_GLOBAL_SOFTMAX=0`: the fused softmax of the matmul attention
