@@ -362,6 +362,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -386,6 +387,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": true,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -408,6 +410,7 @@
    "router_aux_loss_in_head": true,
    "rope": false,
    "flce_default": true,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -434,6 +437,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": true,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -460,6 +464,7 @@
    "router_aux_loss_in_head": true,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [
     "LagunaRMSNorm",
     "LagunaMLP",
@@ -490,6 +495,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -514,6 +520,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": true,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -537,6 +544,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": true,
    "upstream_off": []
@@ -562,6 +570,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": true,
    "upstream_off": [
@@ -588,6 +597,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": true,
    "upstream_off": [
@@ -612,6 +622,7 @@
    "router_aux_loss_in_head": true,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -634,6 +645,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": true,
    "upstream_off": [
@@ -658,6 +670,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": true,
    "upstream_off": [
@@ -684,6 +697,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": true,
    "remote_classes": [],
    "delegates_to_upstream": true,
    "upstream_off": [
@@ -708,6 +722,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -731,6 +746,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -754,6 +770,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -777,6 +794,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -801,6 +819,7 @@
    "router_aux_loss_in_head": false,
    "rope": true,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -825,6 +844,7 @@
    "router_aux_loss_in_head": false,
    "rope": true,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -849,6 +869,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -875,6 +896,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -898,6 +920,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -921,6 +944,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -946,6 +970,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [
     "BailingMoeV2RMSNorm",
     "BailingMoeV2MLP"
@@ -973,6 +998,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "softcapped_head": false,
    "remote_classes": [
     "BailingMoeV3RMSNorm",
     "BailingMoeV3MLP"

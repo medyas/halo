@@ -5,7 +5,9 @@ upstream's own forward; ``HALO_GEMMA4_HEAD_NORM_ROTARY=0`` and ``HALO_GEMMA4_SAN
 
 import functools
 import logging
+import operator
 from collections.abc import Callable, Iterator
+from typing import NamedTuple
 
 import torch
 import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
@@ -66,12 +68,56 @@ _SANDWICH_MISMATCH_ATTR = "_halo_sandwich_norms_mismatch"
 # The decoder layer's norms the two sandwich kernels take, in their argument order.
 _ATTENTION_NORMS = ("post_attention_layernorm", "pre_feedforward_layernorm", "pre_feedforward_layernorm_2")
 _FEED_FORWARD_NORMS = ("post_feedforward_layernorm_1", "post_feedforward_layernorm_2", "post_feedforward_layernorm")
+_SANDWICH_NORMS = _ATTENTION_NORMS + _FEED_FORWARD_NORMS
+_attention_side_norms = operator.attrgetter(*_ATTENTION_NORMS)
+_feed_forward_side_norms = operator.attrgetter(*_FEED_FORWARD_NORMS)
+# On a layer: its _NormVerdict, which reads nothing a step changes.
+_VERDICT_ATTR = "_halo_norm_verdict"
 _UNVECTORIZED = (
     "Gemma4TextDecoderLayer runs upstream's ops past a branch output torch's fused RMSNorm reads with its unvectorized "
     "kernel, whose arithmetic the sandwich kernels do not reproduce: misaligned activations"
 )
 
 _refusals_logged: set[str] = set()
+
+
+class _NormVerdict(NamedTuple):
+    """What a layer's norm modules decide for every call: the self-check's mark or why the kernels' arithmetic is not
+    theirs (``None`` when it is), and the named norms whose weights each call still checks, as FSDP2 swaps them."""
+
+    norms: tuple[nn.Module | None, ...]
+    refusal: str | None
+    weighted: tuple[tuple[str, nn.Module], ...]
+
+
+def _standing_verdict(
+    layer: nn.Module,
+    norms: tuple[nn.Module | None, ...],
+    derive: Callable[[nn.Module], tuple[str | None, tuple[tuple[str, nn.Module], ...]]],
+) -> _NormVerdict:
+    """``layer``'s verdict, derived once while its norm modules are ``norms``: a swapped norm derives it again."""
+    verdict = layer.__dict__.get(_VERDICT_ATTR)
+    if verdict is None or verdict.norms != norms:
+        verdict = _NormVerdict(norms, *derive(layer))
+        layer.__dict__[_VERDICT_ATTR] = verdict
+    return verdict
+
+
+def _mark_mismatch(layer: nn.Module, attr: str, reason: str) -> None:
+    setattr(layer, attr, reason)
+    layer.__dict__.pop(_VERDICT_ATTR, None)
+
+
+def _attention_norms(attention: nn.Module) -> tuple[nn.Module | None, ...]:
+    # A KV-shared layer builds no key or value norm.
+    modules = attention._modules
+    return modules.get("q_norm"), modules.get("k_norm"), modules.get("v_norm")
+
+
+def _sandwich_norms(layer: nn.Module) -> tuple[nn.Module | None, ...]:
+    # A dense layer builds no expert-side norms.
+    modules = layer._modules
+    return tuple(modules.get(name) for name in _SANDWICH_NORMS)
 
 
 def _weight(norm: nn.Module) -> torch.Tensor | None:
@@ -103,15 +149,18 @@ def _arithmetic_refusal(attention: nn.Module) -> str | None:
     return None
 
 
+def _attention_verdict(attention: nn.Module) -> tuple[str | None, tuple[tuple[str, nn.Module], ...]]:
+    refusal = getattr(attention, _MISMATCH_ATTR, None) or _arithmetic_refusal(attention)
+    named = ((name, getattr(attention, name)) for name, _rotates, _emits_values in _kernel_calls(attention))
+    return refusal, tuple((name, norm) for name, norm in named if norm.with_scale)
+
+
 def _kernel_refusal(attention: nn.Module, device: torch.device) -> str | None:
     """Why the kernels cannot stand in for ``attention``'s norms bit for bit, or ``None``."""
-    refusal = getattr(attention, _MISMATCH_ATTR, None) or _arithmetic_refusal(attention)
-    if refusal is not None:
-        return refusal
-    for name, _rotates, _emits_values in _kernel_calls(attention):
-        norm = getattr(attention, name)
-        if not norm.with_scale:
-            continue
+    verdict = _standing_verdict(attention, _attention_norms(attention), _attention_verdict)
+    if verdict.refusal is not None:
+        return verdict.refusal
+    for name, norm in verdict.weighted:
         weight = norm.weight
         # By exact type, as a DTensor is a subclass and this layer imports no torch.distributed: a norm that is its own
         # FSDP2 unit holds a DTensor shard until its forward's all-gather, which the kernels bypass.
@@ -278,7 +327,7 @@ def _route_mismatches_upstream(reached: dict[tuple[torch.device, HeadNormLaunch]
             reason,
         )
         for attention, _name in served:
-            setattr(attention, _MISMATCH_ATTR, reason)
+            _mark_mismatch(attention, _MISMATCH_ATTR, reason)
 
 
 def warm_gemma4_attention_kernels(model: nn.Module) -> None:
@@ -302,8 +351,7 @@ def _sandwich_arithmetic_refusal(layer: nn.Module) -> str | None:
     """Why the sandwich kernels' layout or arithmetic is not ``layer``'s, or ``None``."""
     if not layer.enable_moe_block or layer.hidden_size_per_layer_input:
         return "the layer is dense or takes per-layer inputs, a layout the sandwich kernels do not cover"
-    for name in _ATTENTION_NORMS + _FEED_FORWARD_NORMS:
-        norm = getattr(layer, name)
+    for name, norm in zip(_SANDWICH_NORMS, _sandwich_norms(layer), strict=True):
         if getattr(norm, "native_rms_casting_mode", None) != "gemma" or not norm.with_scale:
             return (
                 f"{name} runs {type(norm).__name__}'s own arithmetic, not torch's fused RMSNorm in Gemma's casting with "
@@ -312,29 +360,32 @@ def _sandwich_arithmetic_refusal(layer: nn.Module) -> str | None:
     return None
 
 
+def _sandwich_verdict(layer: nn.Module) -> tuple[str | None, tuple[tuple[str, nn.Module], ...]]:
+    refusal = getattr(layer, _SANDWICH_MISMATCH_ATTR, None) or _sandwich_arithmetic_refusal(layer)
+    return refusal, tuple(zip(_SANDWICH_NORMS, _sandwich_norms(layer), strict=True))
+
+
 def _sandwich_refusal(layer: nn.Module, hidden_states: torch.Tensor) -> str | None:
     """Why the sandwich kernels cannot stand in for ``layer``'s norms and residual adds on ``hidden_states`` bit for
     bit, or ``None``."""
-    refusal = getattr(layer, _SANDWICH_MISMATCH_ATTR, None) or _sandwich_arithmetic_refusal(layer)
-    if refusal is not None:
-        return refusal
-    if torch.is_autocast_enabled(hidden_states.device.type):
+    verdict = _standing_verdict(layer, _sandwich_norms(layer), _sandwich_verdict)
+    if verdict.refusal is not None:
+        return verdict.refusal
+    device, dtype = hidden_states.device, hidden_states.dtype
+    if torch.is_autocast_enabled(device.type):
         return "autocast is on, under which upstream's norms and adds mix dtypes the sandwich kernels do not"
-    for name in _ATTENTION_NORMS + _FEED_FORWARD_NORMS:
-        weight = getattr(layer, name).weight
+    for name, norm in verdict.weighted:
+        weight = norm.weight
         # By exact type: a DTensor shard is a subclass, and FSDP2 leaves one outside its unit's forward.
         if type(weight) is not nn.Parameter:
             return f"{name}.weight is a {type(weight).__name__}, not a plain Parameter"
-        if weight.shape != (layer.hidden_size,) or (weight.device, weight.dtype) != (
-            hidden_states.device,
-            hidden_states.dtype,
-        ):
+        if weight.shape != (layer.hidden_size,) or weight.dtype != dtype or weight.device != device:
             return (
                 f"{name}.weight is {weight.dtype} [{', '.join(map(str, weight.shape))}] on {weight.device}, not the "
-                f"hidden states' {hidden_states.dtype} [{layer.hidden_size}] on {hidden_states.device}"
+                f"hidden states' {dtype} [{layer.hidden_size}] on {device}"
             )
     scalar = layer.layer_scalar
-    if scalar.numel() != 1 or scalar.device != hidden_states.device or scalar.requires_grad:
+    if scalar.numel() != 1 or scalar.device != device or scalar.requires_grad:
         return "layer_scalar is not one element on the hidden states' device without a gradient"
     return None
 
@@ -366,8 +417,9 @@ def _upstream_after_attention(layer: nn.Module, attention, residual) -> torch.Te
     flat = residual.reshape(-1, residual.shape[-1])
     _, top_k_weights, top_k_index = layer.router(flat)
     experts = layer.experts(layer.pre_feedforward_layernorm_2(flat), top_k_index, top_k_weights)
-    norms = tuple(getattr(layer, name) for name in _FEED_FORWARD_NORMS)
-    return _upstream_feed_forward_residual(norms, layer.layer_scalar, dense, experts.reshape(residual.shape), residual)
+    return _upstream_feed_forward_residual(
+        _feed_forward_side_norms(layer), layer.layer_scalar, dense, experts.reshape(residual.shape), residual
+    )
 
 
 def _sandwich_decoder_forward(
@@ -397,14 +449,14 @@ def _sandwich_decoder_forward(
     if not is_vectorizable(hidden_states):
         warn_once(logger, _refusals_logged, "attention", "%s", _UNVECTORIZED)
         return _upstream_after_attention(self, hidden_states, residual)
-    attention_norms = tuple(getattr(self, name) for name in _ATTENTION_NORMS)
+    attention_norms = _attention_side_norms(self)
     residual, router_input, hidden_states, experts_input = attention_residual_norms(
         hidden_states, residual, _norm_weights(attention_norms), _norm_eps(attention_norms)
     )
     dense = self.mlp(hidden_states)
     _, top_k_weights, top_k_index = self.router(router_input)
     experts = self.experts(experts_input, top_k_index, top_k_weights).reshape(residual.shape)
-    feed_forward_norms = tuple(getattr(self, name) for name in _FEED_FORWARD_NORMS)
+    feed_forward_norms = _feed_forward_side_norms(self)
     if not (is_vectorizable(dense) and is_vectorizable(experts)):
         warn_once(logger, _refusals_logged, "feed_forward", "%s", _UNVECTORIZED)
         return _upstream_feed_forward_residual(feed_forward_norms, self.layer_scalar, dense, experts, residual)
@@ -443,7 +495,7 @@ def _sandwich_mismatch(layer: nn.Module, device: torch.device, dtype: torch.dtyp
 
     attention, residual = leaves(2)
     attention_weights = weights()
-    attention_norms = tuple(getattr(layer, name) for name in _ATTENTION_NORMS)
+    attention_norms = _attention_side_norms(layer)
     post, pre, experts_norm = (_stock_norm(n, w) for n, w in zip(attention_norms, attention_weights, strict=True))
     fused = attention_residual_norms(attention, residual, tuple(attention_weights), _norm_eps(attention_norms))
     # Upstream's order: the pre-feed-forward norm before the router's view, the residual's own gradient first.
@@ -457,7 +509,7 @@ def _sandwich_mismatch(layer: nn.Module, device: torch.device, dtype: torch.dtyp
         return stage
     dense, experts, residual = leaves(3)
     feed_forward_weights = weights()
-    feed_forward_norms = tuple(getattr(layer, name) for name in _FEED_FORWARD_NORMS)
+    feed_forward_norms = _feed_forward_side_norms(layer)
     norms = tuple(_stock_norm(n, w) for n, w in zip(feed_forward_norms, feed_forward_weights, strict=True))
     scalar = probe(1, scale=0.5)
     eps = _norm_eps(feed_forward_norms)
@@ -496,7 +548,7 @@ def _route_sandwich_mismatches_upstream(forms: dict[tuple[torch.device, torch.dt
             reason,
         )
         for layer in layers:
-            setattr(layer, _SANDWICH_MISMATCH_ATTR, reason)
+            _mark_mismatch(layer, _SANDWICH_MISMATCH_ATTR, reason)
 
 
 def warm_gemma4_sandwich_norm_kernels(model: nn.Module) -> None:

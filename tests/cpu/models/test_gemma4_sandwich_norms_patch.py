@@ -147,6 +147,24 @@ def test_a_layer_the_kernels_cannot_serve_is_refused(change, match):
     assert refusal is not None and match in refusal, refusal
 
 
+def test_a_layers_verdict_is_derived_once_until_a_norm_changes_it(monkeypatch):
+    """A step reads the layer's standing verdict and checks only what FSDP2 or the input changes per call: a swapped
+    norm module derives it again."""
+    derived = []
+    arithmetic_refusal = gemma4._sandwich_arithmetic_refusal
+    monkeypatch.setattr(
+        gemma4, "_sandwich_arithmetic_refusal", lambda layer: derived.append(layer) or arithmetic_refusal(layer)
+    )
+    layer = _layer()
+    hidden = torch.zeros(1, dtype=torch.bfloat16)
+    assert [gemma4._sandwich_refusal(layer, hidden) for _ in range(3)] == [None] * 3
+    assert len(derived) == 1
+    assert "float32" in gemma4._sandwich_refusal(layer, hidden.float())
+    layer.post_feedforward_layernorm = _layer(liger_norms=False).post_feedforward_layernorm
+    assert "own arithmetic" in gemma4._sandwich_refusal(layer, hidden)
+    assert len(derived) == 2
+
+
 def test_autocast_is_refused():
     with torch.autocast("cpu", dtype=torch.bfloat16):
         refusal = gemma4._sandwich_refusal(_layer(), torch.zeros(1, dtype=torch.bfloat16))
@@ -374,6 +392,7 @@ def test_the_self_check_names_the_stage_that_differs(eager_kernels, monkeypatch,
 def test_a_mismatched_form_sends_its_layers_to_upstream_with_a_warning(monkeypatch, caplog):
     layers = [_layer(), _layer(seed=1)]
     other = _layer(seed=2)
+    assert gemma4._sandwich_refusal(layers[0], torch.zeros(1, dtype=torch.bfloat16)) is None
     monkeypatch.setattr(gemma4, "_sandwich_mismatch", lambda layer, device, dtype: "feed-forward side output")
     forms = {(torch.device("cpu"), torch.bfloat16, _HIDDEN): layers}
     with caplog.at_level(logging.WARNING, logger=gemma4.__name__):

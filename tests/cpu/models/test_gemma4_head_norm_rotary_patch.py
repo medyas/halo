@@ -505,6 +505,29 @@ def test_a_mismatched_form_sends_its_layers_to_upstream_with_a_warning(monkeypat
     assert all("weight gradient differs from upstream's" in warning for warning in warnings), warnings
 
 
+def test_a_layers_verdict_is_derived_once_until_a_norm_or_the_check_changes_it(monkeypatch):
+    """A step reads the layer's standing verdict; swapping a norm module derives it again, and the self-check's mark
+    reaches a layer that already ran."""
+    forward = _stand_in_dispatch(monkeypatch)
+    derived = []
+    arithmetic_refusal = gemma4._arithmetic_refusal
+    monkeypatch.setattr(
+        gemma4, "_arithmetic_refusal", lambda attention: derived.append(attention) or arithmetic_refusal(attention)
+    )
+    attentions = _attentions(_GEOMETRIES["keys_as_values"])
+    attention = next(a for a in attentions if a.v_proj is None and not a.is_kv_shared_layer)
+    assert [forward(attention, _hidden()) for _ in range(3)] == ["fused"] * 3
+    assert len(derived) == 1
+    attention.v_norm = gemma4_modeling.Gemma4RMSNorm(attention.head_dim, with_scale=False)
+    assert [forward(attention, _hidden()) for _ in range(2)] == ["upstream"] * 2
+    assert len(derived) == 2
+    other = next(a for a in attentions if a is not attention and not a.is_kv_shared_layer)
+    assert forward(other, _hidden()) == "fused"
+    monkeypatch.setattr(gemma4, "_kernel_mismatch", lambda *args: "weight gradient")
+    gemma4._route_mismatches_upstream(_reached([other]))
+    assert forward(other, _hidden()) == "upstream"
+
+
 def test_layers_off_torchs_fused_norm_are_not_probed(monkeypatch):
     """Upstream's own norm already sends such a layer to upstream's forward, and its arithmetic is not the kernels'."""
 

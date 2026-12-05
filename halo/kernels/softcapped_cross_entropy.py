@@ -49,7 +49,9 @@ def _softcap_backward(grad, tanh_out, inv_cap, cap):
     return (d_scaled.to(tl.float32) * inv_cap).to(dtype)
 
 
-@triton.jit
+# The targets are read one element at a time, so their alignment changes no instruction; keyed on it, those a batch-1 row
+# shifts out of its padded labels (eight bytes past an aligned start) would select a binary the probe never built.
+@triton.jit(do_not_specialize_on_alignment=["targets_ptr"])
 def _softcapped_ce_forward_kernel(
     logits_ptr,
     logits_stride,
@@ -107,7 +109,7 @@ def _softcapped_ce_forward_kernel(
     tl.store(entropy_ptr + row, lse - weighted / d)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["targets_ptr", "grad_loss_ptr"])
 def _softcapped_ce_backward_kernel(
     logits_ptr,
     logits_stride,

@@ -6,6 +6,7 @@ width, dtype and flag set serves every batch and sequence length."""
 
 from __future__ import annotations
 
+import functools
 from typing import NamedTuple
 
 import torch
@@ -202,6 +203,7 @@ def _backward_kernel(
         tl.store(dx_ptr + x_rows + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
+@functools.cache
 def _tiling(head_dim: int) -> tuple[int, int]:
     """``(ROW_WARPS, BLOCK_T)`` for one head width."""
     if head_dim % _WARP_ELEMENTS or head_dim // _WARP_ELEMENTS not in _ROW_WARPS:
