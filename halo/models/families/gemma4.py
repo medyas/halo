@@ -272,6 +272,13 @@ def _stock_norm(norm: nn.Module, weight: torch.Tensor | None) -> Callable[[torch
     return functools.partial(function, _WeightOverride(norm, weight))
 
 
+def _with_zero_rows(cotangent: torch.Tensor, dim: int) -> torch.Tensor:
+    """``cotangent`` with token 3 along ``dim`` all ``-0.0`` and token 7 all ``+0.0``, as a padded token's gradient."""
+    cotangent.select(dim, 3).fill_(-0.0)
+    cotangent.select(dim, 7).fill_(0.0)
+    return cotangent
+
+
 def _kernel_mismatch(attention: nn.Module, name: str, device: torch.device, launch: HeadNormLaunch) -> str | None:
     """The first of output, input gradient and weight gradient where ``launch`` differs from upstream's chain over
     ``attention``'s ``name`` norm (its norm, rotary and transpose) on a seeded probe, or ``None``. Leaves nothing
@@ -282,8 +289,11 @@ def _kernel_mismatch(attention: nn.Module, name: str, device: torch.device, laun
         return torch.randn(*shape, generator=generator).to(device=device, dtype=dtype)
 
     head_dim, norm = launch.head_dim, getattr(attention, name)
-    # Two heads over 37 tokens: past one tile of rows and off a tile multiple.
-    x = probe(1, 37, 2 * head_dim, dtype=launch.dtype).requires_grad_()
+    # Two heads over 37 tokens: past one tile of rows and off a tile multiple. A token of zeros and tokens of -0.0 and
+    # +0.0 gradient hold every signed zero to torch's.
+    x = probe(1, 37, 2 * head_dim, dtype=launch.dtype)
+    x[0, 5] = 0.0
+    x.requires_grad_()
     weight = None
     if launch.weight_dtype is not None:
         weight = (1 + 0.1 * probe(head_dim, dtype=torch.float32)).to(launch.weight_dtype).requires_grad_()
@@ -303,7 +313,7 @@ def _kernel_mismatch(attention: nn.Module, name: str, device: torch.device, laun
     if launch.emit_values:
         stock += (_stock_norm(attention.v_norm, None)(heads).transpose(1, 2),)
     inputs = (x,) if weight is None else (x, weight)
-    cotangents = [probe(*out.shape, dtype=out.dtype) for out in fused]
+    cotangents = [_with_zero_rows(probe(*out.shape, dtype=out.dtype), dim=2) for out in fused]
     fused_grads = torch.autograd.grad(fused, inputs, cotangents)
     stock_grads = torch.autograd.grad(stock, inputs, cotangents)
     stages = (
@@ -312,7 +322,7 @@ def _kernel_mismatch(attention: nn.Module, name: str, device: torch.device, laun
         ("weight gradient", fused_grads[1:], stock_grads[1:]),
     )
     for stage, got, want in stages:
-        if not all(torch.equal(a, b) for a, b in zip(got, want, strict=True)):
+        if not all(same_bits(a, b) for a, b in zip(got, want, strict=True)):
             return stage
     return None
 
@@ -485,8 +495,12 @@ def _sandwich_mismatch(layer: nn.Module, device: torch.device, dtype: torch.dtyp
         return (scale * torch.randn(*shape, generator=generator)).to(device=device, dtype=dtype)
 
     def leaves(count: int) -> list[torch.Tensor]:
-        # Three tokens past one, 37 rows: off every tile, past torch's smallest weight-gradient row switch.
-        return [probe(1, 37, width, scale=3.0).requires_grad_() for _ in range(count)]
+        # Three tokens past one, 37 rows: off every tile, past torch's smallest weight-gradient row switch. A row of
+        # zeros in every leaf reaches each norm as a zero input.
+        rows = [probe(1, 37, width, scale=3.0) for _ in range(count)]
+        for row in rows:
+            row[0, 5] = 0.0
+        return [row.requires_grad_() for row in rows]
 
     def weights() -> list[torch.Tensor]:
         return [(1 + probe(width, scale=0.1)).requires_grad_() for _ in range(3)]
@@ -498,7 +512,7 @@ def _sandwich_mismatch(layer: nn.Module, device: torch.device, dtype: torch.dtyp
         count, weights_at = len(fused), len(fused) + len(inputs) - 3
         stages = (("output", 0, count), ("input gradient", count, weights_at), ("weight gradient", weights_at, None))
         for stage, start, stop in stages:
-            if not all(torch.equal(a, b) for a, b in zip(got[start:stop], want[start:stop], strict=True)):
+            if not all(same_bits(a, b) for a, b in zip(got[start:stop], want[start:stop], strict=True)):
                 return f"{side} {stage}"
         return None
 
@@ -512,7 +526,7 @@ def _sandwich_mismatch(layer: nn.Module, device: torch.device, dtype: torch.dtyp
     pre_out = pre(hidden)
     flat = hidden.reshape(-1, width)
     stock = (hidden, flat, pre_out, experts_norm(flat))
-    cotangents = [probe(*out.shape, scale=1e-3) for out in fused]
+    cotangents = [_with_zero_rows(probe(*out.shape, scale=1e-3), dim=-2) for out in fused]
     stage = compare("attention side", fused, stock, [attention, residual, *attention_weights], cotangents)
     if stage is not None:
         return stage
@@ -525,7 +539,7 @@ def _sandwich_mismatch(layer: nn.Module, device: torch.device, dtype: torch.dtyp
     fused = (feed_forward_residual_norms(dense, experts, residual, tuple(feed_forward_weights), eps, scalar),)
     stock = (_upstream_feed_forward_residual(norms, scalar, dense, experts, residual),)
     inputs = [dense, experts, residual, *feed_forward_weights]
-    return compare("feed-forward side", fused, stock, inputs, [probe(1, 37, width, scale=1e-3)])
+    return compare("feed-forward side", fused, stock, inputs, [_with_zero_rows(probe(1, 37, width, scale=1e-3), -2)])
 
 
 def _sandwich_forms(model: nn.Module) -> dict[tuple[torch.device, torch.dtype, int], list[nn.Module]]:

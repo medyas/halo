@@ -12,6 +12,7 @@ from torch import nn
 from transformers import Gemma4TextConfig
 
 from halo.kernels import sandwich_norms
+from halo.kernels.raw_bits import same_bits
 from halo.kernels.sandwich_norms import warm_sandwich_norm_kernels
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
@@ -82,6 +83,9 @@ def layer_inputs(layer, batch: int, seq: int, distribution: str = "normal", seed
     cos, sin = rotary(hidden.to(dtype), positions, "sliding_attention")
     kwargs = {"position_embeddings": (cos, sin), "position_ids": positions, "shared_kv_states": {}}
     cotangent = (1e-3 * torch.randn(batch, seq, width, device="cuda", generator=generator)).to(dtype)
+    if distribution == "zero_rows":
+        # A padded tail: the last tokens' gradient all -0.0 or +0.0, which reaches every norm of those rows as zero.
+        cotangent[:, -8::2], cotangent[:, -7::2] = -0.0, 0.0
     return (3 * hidden).to(dtype), kwargs, cotangent
 
 
@@ -98,12 +102,16 @@ def _labels(layer) -> list[str]:
     return ["output", "input gradient", *(name for name, p in layer.named_parameters() if p.requires_grad)]
 
 
+def _bits(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.view(torch.int16 if tensor.element_size() == 2 else torch.int32)
+
+
 def _differences(layer, got: list[torch.Tensor], want: list[torch.Tensor]) -> list[str]:
     assert len(got) == len(want), (len(got), len(want))
     findings = []
     for label, a, b in zip(_labels(layer), got, want, strict=True):
-        if not torch.equal(a, b):
-            differ = a != b
+        if not same_bits(a, b):
+            differ = _bits(a) != _bits(b)
             findings.append(
                 f"{label}: {int(differ.sum())} of {a.numel()} differ, largest by "
                 f"{(a.double() - b.double()).abs().max().item():.3e}"
@@ -135,6 +143,18 @@ def test_the_layer_is_upstreams_bit_for_bit():
     layer = build_layer()
     _check_layer(layer, [(f"{b}x{s}", layer_inputs(layer, b, s)) for b, s in TOKEN_SHAPES])
     _check_layer(layer, [("channel_scaled 1x1024", layer_inputs(layer, 1, 1024, "channel_scaled"))])
+
+
+def test_zero_rows_keep_torchs_signed_zeros():
+    """A padded tail of -0.0 and +0.0 gradient rows gives torch's signed zeros, which value equality cannot tell
+    apart, in bf16 and fp32; the self-check's probe, whose rows of zeros and of zero gradient hold the same, passes
+    in bf16, fp16 and fp32."""
+    for dtype in (torch.bfloat16, torch.float32):
+        layer = build_layer(dtype)
+        _check_layer(layer, [(f"zero_rows {dtype} 1x1024", layer_inputs(layer, 1, 1024, "zero_rows"))])
+    layer = build_layer()
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        assert gemma4._sandwich_mismatch(layer, torch.device("cuda"), dtype) is None, dtype
 
 
 def test_frozen_norms_are_upstreams_bit_for_bit():
@@ -224,6 +244,7 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     apply_gemma4_patches()
     record_check(checks, "the_layer_is_upstreams_bit_for_bit", test_the_layer_is_upstreams_bit_for_bit)
+    record_check(checks, "zero_rows_keep_torchs_signed_zeros", test_zero_rows_keep_torchs_signed_zeros)
     record_check(checks, "frozen_norms_are_upstreams_bit_for_bit", test_frozen_norms_are_upstreams_bit_for_bit)
     record_check(checks, "fp32_is_upstreams_bit_for_bit", test_fp32_is_upstreams_bit_for_bit)
     record_check(checks, "a_wrong_kernel_fails", test_a_wrong_kernel_fails)

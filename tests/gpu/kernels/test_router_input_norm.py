@@ -67,7 +67,7 @@ def _assert_exact(x, scale, grad, label: str, scale_grad: bool = True) -> None:
     got = _run(router_input_norm, x, scale, grad, scale_grad)
     want = _run(_upstream, x, scale, grad, scale_grad)
     for stage, a, b in zip(("output", "input gradient", "scale gradient"), got, want, strict=False):
-        assert same_bits(a, b), f"{label}: {stage}: {int((a != b).sum())} differ"
+        assert same_bits(a, b), f"{label}: {stage}: raw bits differ, {int((a != b).sum())} elements by value"
 
 
 def test_bits_match_upstream_at_the_routers_shapes():

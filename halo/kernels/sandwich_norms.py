@@ -94,18 +94,10 @@ def _stats(acc, grad, weight, x, rstd, ROWS: tl.constexpr):
 @triton.jit
 def _input_grad(grad, weight, x, rstd, stats, inv_width, WIDTH: tl.constexpr):
     """torch's RMSNorm input gradient ``(N * w * dy - x * rstd * stats) * (1 / N) * rstd``; nvcc contracts the first
-    product into the subtraction."""
+    product into the subtraction. A multiply negates the subtrahend: Triton's unary minus is ``0 - x``, which turns
+    ``-0.0`` positive and loses torch's signed zero on a row of zero gradient or zero input."""
     rstd = rstd[:, None, None]
-    return tl.fma(WIDTH * weight, grad, -((x * rstd) * stats[:, None, None])) * (inv_width * rstd)
-
-
-@triton.jit
-def _weightless_input_grad(grad, x, rstd, stats, inv_width, WIDTH: tl.constexpr):
-    """torch's input gradient of a weightless RMSNorm, ``(N * dy - x * rstd * stats) * (1 / N) * rstd``, the first
-    product contracted into the subtraction. A multiply negates the subtrahend: Triton's unary minus is ``0 - x``,
-    which turns ``-0.0`` positive."""
-    rstd = rstd[:, None, None]
-    return tl.fma(WIDTH * 1.0, grad, ((x * rstd) * stats[:, None, None]) * -1.0) * (inv_width * rstd)
+    return tl.fma(WIDTH * weight, grad, ((x * rstd) * stats[:, None, None]) * -1.0) * (inv_width * rstd)
 
 
 @triton.jit
@@ -393,7 +385,7 @@ def _router_input_backward_kernel(
     for k in tl.static_range(CHUNKS):
         offsets, mask, cols = _chunk(rows, k, rows_total, WIDTH)
         _scaled_grad, normed_grad = _router_input_grads(grad_ptr, scale_ptr, offsets, mask, cols, scalar, dtype, WIDTH)
-        dx = _weightless_input_grad(normed_grad, _load(x_ptr, offsets, mask), rstd, stats, inv_width, WIDTH)
+        dx = _input_grad(normed_grad, 1.0, _load(x_ptr, offsets, mask), rstd, stats, inv_width, WIDTH)
         tl.store(dx_ptr + offsets, dx.to(dtype), mask=mask)
 
 
