@@ -12,10 +12,9 @@ import torch
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 
-from halo.env import env_flag
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
-from halo.model_loading.liger.cross_entropy import bind_softcapped_head, patch_loss_utils_cross_entropy
+from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
@@ -459,23 +458,10 @@ def apply_liger_kernel(
     return applied_config
 
 
-def _serves_softcapped_head(model_config) -> bool:
-    """Whether the scoped CE patch scores the model's own softcapped head, of a family whose spec declares that head
-    (``softcapped_head``), with ``HALO_SOFTCAPPED_HEAD`` on."""
-    applied = getattr(model_config, LIGER_APPLIED_CONFIG_ATTR, None) or {}
-    applier = _toolkit_applier(*_resolve_applier(*_liger_model_types(model_config)))
-    return (
-        bool(applied.get("cross_entropy"))
-        and applier is not None
-        and applier.spec.softcapped_head
-        and env_flag("HALO_SOFTCAPPED_HEAD", True)
-    )
-
-
 def finalize_liger_after_direct_load(training_config, original_use_liger: bool, model) -> None:
     """Reconcile TRL's ``use_liger_kernel`` after a direct load applied Liger. Under FLCE the model returns no logits,
     so the flag stays on (or TRL slices ``None``) with the applied config pinned; otherwise it clears, so TRL does not
-    re-apply over the patches, and a family declaring a softcapped head binds it."""
+    re-apply over the patches."""
     if not original_use_liger:
         return
     if fused_loss_applied(model.config):
@@ -485,8 +471,3 @@ def finalize_liger_after_direct_load(training_config, original_use_liger: bool, 
         )
     else:
         training_config.use_liger_kernel = False
-        if _serves_softcapped_head(model.config) and bind_softcapped_head(model) and is_global_main_process():
-            logger.info(
-                f"Softcapped head for {type(model).__name__}: a training forward with labels scores the softcapped "
-                f"logits in one Triton pass each way, bit for bit with its own head and Liger's cross-entropy."
-            )

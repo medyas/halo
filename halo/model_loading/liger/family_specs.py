@@ -52,9 +52,6 @@ class LigerFamilySpec:
     rope: bool = False
     # True mirrors Liger's own loss default (FLCE on, CE off), for a vocab whose logits plane binds memory.
     flce_default: bool = False
-    # The `*ForCausalLM` and multimodal wrapper heads softcap their logits in their dtype before `ForCausalLMLoss`: under
-    # the scoped CE the softcapped head (`bind_softcapped_head`) scores them bit for bit, building no logits plane.
-    softcapped_head: bool = False
     # The class names that identify a `trust_remote_code` modeling module once transformers loads it,
     # every class a role names included. Empty for a family that only loads from transformers.
     remote_classes: tuple[str, ...] = ()
@@ -261,8 +258,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         upstream_off=("rms_norm",),
     ),
     # Gemma 4: the norms (fp32 normalize and weight multiply, some weightless) take torch's fused kernel.
-    # Upstream owns the rotary (off) and the head, which the softcapped head serves. `geglu` is taken over for
-    # `Gemma4TextMLP`, the dense MLP beside every layer's experts: upstream's swap never checks the activation.
+    # Upstream owns the rotary (off) and the head. `geglu` is taken over for `Gemma4TextMLP`, the dense
+    # MLP beside every layer's experts: upstream's swap never checks the activation.
     LigerFamilySpec(
         model_types=("gemma4_text",),
         modeling_module="transformers.models.gemma4.modeling_gemma4",
@@ -270,7 +267,6 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
         glu_mlp=("Gemma4TextMLP",),
-        softcapped_head=True,
         delegates_to_upstream=True,
         upstream_off=("geglu", "rms_norm"),
     ),

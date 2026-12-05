@@ -609,9 +609,6 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "gemma4"), timeout=900
     ),
     "kernels/test_sandwich_norms.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe", "gemma4"), timeout=900),
-    "kernels/test_softcapped_cross_entropy.py": TestSpec(
-        nproc=1, markers=("gpu", "core", "1gpu", "moe", "gemma4"), timeout=900
-    ),
     "kernels/test_family_kernel_stack_numerics.py": TestSpec(
         nproc=1,
         markers=("gpu", "full", "1gpu", "moe", *_family_markers(_TINY_MOE_FAMILIES)),

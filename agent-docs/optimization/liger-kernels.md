@@ -288,8 +288,7 @@ binds each missing name to Liger's generic output with a `rope_deltas` field, an
 
 **CrossEntropy** (default) replaces only the loss function; the model still materializes the
 `[batch, seq, vocab]` logits. Logits stay available for metrics (entropy, token accuracy), and it works with
-every trainer. Gemma 4's training forward skips them: its [softcapped head](../models/gemma4.md#softcapped-head)
-scores the raw logits in one pass each way, bit for bit with this path, and returns the two metrics.
+every trainer.
 
 **FusedLinearCrossEntropy** fuses `lm_head` with the loss, never materializing logits ([measured
 saving](#benchmarks)). On Halo 1.2.0 it runs at equal speed or faster: Qwen3-8B and Qwen3-30B-A3B at 16k within 0.2%
