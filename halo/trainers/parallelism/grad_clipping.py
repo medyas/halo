@@ -102,12 +102,14 @@ class GradientClippingMixin:
             if self.parallelism_config.is_tp_mode:
                 self._sync_tp_replicated_grads(self._non_expert_params(params))
 
-        self.accelerator.clip_grad_norm_ = self._global_norm_clip("Expert-parallel", sync, defer_to_optimizer=True)
+        self.accelerator.clip_grad_norm_ = self._installed_global_norm_clip = self._global_norm_clip(
+            "Expert-parallel", sync, defer_to_optimizer=True
+        )
 
     def _install_tp_clip(self) -> None:
         """TP mixes DTensor params with plain replicated ones, which accelerate's ``torch._foreach_norm`` refuses
         together. Replicated grads are TP-averaged first, else the weights and the norm diverge across the TP group."""
-        self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+        self.accelerator.clip_grad_norm_ = self._installed_global_norm_clip = self._global_norm_clip(
             "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=False
         )
 
@@ -145,6 +147,19 @@ class GradientClippingMixin:
             return global_norm
 
         return clip_grad_norm_
+
+    def _clip_grad_norm(self, model):
+        """HF's clip of ``model.parameters()``, handed to an installed :meth:`_global_norm_clip` as a list memoized per
+        model object until the wrap clears it: the same parameters in the same order, ``requires_grad`` and ``grad``
+        read by the clip per step. Any other clip, whose parameters this trainer's wrap does not track, takes HF's."""
+        clip = self.accelerator.clip_grad_norm_
+        if clip is not getattr(self, "_installed_global_norm_clip", None):
+            return super()._clip_grad_norm(model)
+        cached_model, params = getattr(self, "_clip_params_of", (None, None))
+        if cached_model is not model:
+            params = list(model.parameters())
+            self._clip_params_of = (model, params)
+        return clip(params, self.args.max_grad_norm)
 
     def _grad_scale_deferring_optimizer(self, params: list):
         """Only an optimizer exposing ``defer_grad_scale`` (AdamWBF16) whose parameters with gradients are exactly the

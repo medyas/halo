@@ -58,6 +58,24 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
     return True
 
 
+def _deferred_param_classes(
+    model: nn.Module, expert_ids: set[int], ep_ids: set[int]
+) -> tuple[list[nn.Parameter], list[nn.Parameter], list[tuple[str, nn.Parameter]]]:
+    """Every parameter, frozen ones included, in model order: expert shards, world-averaged params, and the named
+    non-EP DTensors the deferred-DP replica average takes."""
+    experts: list[nn.Parameter] = []
+    world: list[nn.Parameter] = []
+    sharded: list[tuple[str, nn.Parameter]] = []
+    for name, param in model.named_parameters():
+        if id(param) in expert_ids:
+            experts.append(param)
+        elif id(param) in ep_ids or not isinstance(param, DTensor):
+            world.append(param)
+        else:
+            sharded.append((name, param))
+    return experts, world, sharded
+
+
 class GradientSyncMixin:
     # Set by the mode ladder over a quantized base: FSDP2 cannot shard it, so the trainer's own sweep is the sync.
     _qlora_grad_sync: bool = False
@@ -210,24 +228,23 @@ class GradientSyncMixin:
         reduce_grads_bucketed(replica_grads, op=dist.ReduceOp.AVG, group=replica_group, fp32=fp32)
 
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
-        """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
-        EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
-        (``is_deferred_dp``: replica-group AVG)."""
-        expert_ids = self._get_sharded_expert_param_ids()
-        ep_ids = self._get_ep_param_ids()
-        expert_params: list[nn.Parameter] = []
-        world_params: list[nn.Parameter] = []
+        """``(expert, world, replica)`` trainable params in model order: expert FFN shards (SUM over replicas, then the
+        DP divide), router / replicated EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards
+        within the EP group (``is_deferred_dp``: replica-group AVG). Membership is memoized per model object until the
+        wrap clears it; ``requires_grad`` is read per call."""
+        model = self._top_level_model()
+        cached_model, classes = getattr(self, "_deferred_params_of", (None, None))
+        if cached_model is not model:
+            classes = _deferred_param_classes(model, self._get_sharded_expert_param_ids(), self._get_ep_param_ids())
+            self._deferred_params_of = (model, classes)
+        experts, world, sharded = classes
         replica_params: list[nn.Parameter] = []
-        for name, param in self._top_level_model().named_parameters():
-            if not param.requires_grad:
-                continue
-            if id(param) in expert_ids:
-                expert_params.append(param)
-            elif id(param) in ep_ids or not isinstance(param.data, DTensor):
-                world_params.append(param)
-            elif ep_cfg.is_deferred_dp:
+        if sharded and ep_cfg.is_deferred_dp:
+            for name, param in sharded:
+                if not param.requires_grad:
+                    continue
                 # Valid only when sharded over the EP group (1D mesh); any other mesh averages different slices.
-                mesh = param.data.device_mesh
+                mesh = param.device_mesh
                 if mesh.ndim != 1 or mesh.size() != ep_cfg.ep_group_size:
                     raise RuntimeError(
                         f"Deferred cross-replica DP sync expects FSDP sharding over the EP group "
@@ -235,7 +252,7 @@ class GradientSyncMixin:
                         f"'{name}'. This topology must not set is_deferred_dp."
                     )
                 replica_params.append(param)
-        return expert_params, world_params, replica_params
+        return [p for p in experts if p.requires_grad], [p for p in world if p.requires_grad], replica_params
 
     def _non_expert_params(self, params) -> list[nn.Parameter]:
         """``params`` minus the rank-owned EP/ETP expert shards; selected structurally, never by rank-local grad
@@ -261,8 +278,8 @@ class GradientSyncMixin:
                 continue
             if (
                 id(p) not in per_head_norm_ids
-                and isinstance(p.data, DTensor)
-                and MeshDim.TP in mesh_dim_names(p.data.device_mesh)
+                and isinstance(p, DTensor)
+                and MeshDim.TP in mesh_dim_names(p.device_mesh)
             ):
                 # Plan-sharded: the TP forward's collectives leave each rank's gradient complete for its shard. A
                 # DTensor without a tp dim is FSDP's dp shard of a TP-replicated param, whose reduce-scatter runs per

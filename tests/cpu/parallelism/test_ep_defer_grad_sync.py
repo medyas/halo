@@ -235,10 +235,12 @@ class _FakeDTensor:
         self.device_mesh = SimpleNamespace(ndim=ndim, size=lambda: size)
 
 
-class _FakeParam:
-    def __init__(self, data):
+class _FakeParam(_FakeDTensor):
+    """An FSDP2 parameter is itself the DTensor."""
+
+    def __init__(self, ndim: int, size: int):
+        super().__init__(ndim, size)
         self.requires_grad = True
-        self.data = data
         self.grad = SimpleNamespace(_local_tensor=torch.zeros(2))
 
 
@@ -264,7 +266,7 @@ def _deferred_sweep_host(**ep_attrs):
         _get_sharded_expert_param_ids=lambda: set(),
         _get_ep_param_ids=lambda: set(),
         _top_level_model=lambda: SimpleNamespace(
-            named_parameters=lambda: [("layers.0.mlp.gate.weight", _FakeParam(_FakeDTensor(1, 4)))]
+            named_parameters=lambda: [("layers.0.mlp.gate.weight", _FakeParam(1, 4))]
         ),
     )
     host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
