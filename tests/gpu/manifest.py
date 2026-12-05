@@ -699,6 +699,8 @@ MANIFEST: dict[str, TestSpec] = {
     "optimizers/test_bf16_optimizer_ep.py": TestSpec(
         nproc=8, markers=("gpu", "full", "8gpu", "ep", "moe", "gptoss"), timeout=1000
     ),
+    # One rank of the single-group EP clip and sweep, run without launching EP, so no parallelism-axis marker.
+    "optimizers/test_ep_grad_divide_fold.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "optimizers/test_flash_adamw.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "optimizers/test_lowp_master_feasibility.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "optimizers/test_muon_parallel.py": TestSpec(

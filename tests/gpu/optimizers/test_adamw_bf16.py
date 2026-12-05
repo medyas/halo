@@ -12,6 +12,7 @@ from halo.kernels.lowp.quantization import cached_fake_quant
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.optimizers.flash_adamw import build_flash_adamw_optimizer
 from halo.optimizers.muon import build_muon_optimizer
+from tests.common.equivalence.tensor_records import bitwise_equal
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.optimizer_state import assert_optimizer_state_bit_exact
 
@@ -455,6 +456,47 @@ def test_deferred_grad_scale_matches_prescaled_grads():
                 assert torch.equal(a, b), (scale, device, use_triton)
 
 
+def test_deferred_grad_divide_matches_divided_grads():
+    """The deferred divide equals ``grad.div_(divisor)`` before the step in raw bits, on the fused CUDA kernel and the
+    eager path, beside an undivided param, under a clip scale and the skip flag. 3 is inexact in bf16, where folding the
+    divide into the clip scale would round differently; the powers of two are the EP sweep's."""
+    torch.manual_seed(0)
+    shapes = [((4099,), torch.bfloat16), ((33, 65), torch.bfloat16), ((17,), torch.float32)]
+    divided = (0, 2)
+    probe = torch.randn(1 << 16, device="cuda").to(torch.bfloat16)
+    merged = (probe.float() * (0.3 / 3)).to(torch.bfloat16)
+    assert not bitwise_equal(probe.div(3).float().mul(0.3).to(torch.bfloat16), merged), (
+        "premise: one merged multiply rounds unlike the divide and then the scale"
+    )
+    for divisor in (3, 2, 4, 8):
+        for scale in (None, 0.3):
+            for device, use_triton in (("cuda", True), ("cpu", False)):
+                base = [torch.randn(shape, device=device).to(dtype) for shape, dtype in shapes]
+                grads = [torch.randn_like(t) for t in base]
+                results = []
+                for deferred in (False, True):
+                    params = [nn.Parameter(t.clone()) for t in base]
+                    optimizer = AdamWBF16(
+                        [(f"p{i}", p) for i, p in enumerate(params)], lr=1e-2, weight_decay=0.1, use_triton=use_triton
+                    )
+                    for _ in range(3):
+                        for i, (p, g) in enumerate(zip(params, grads, strict=True)):
+                            p.grad = g.clone().div_(divisor) if i in divided and not deferred else g.clone()
+                        if deferred:
+                            optimizer.defer_grad_divide([params[i] for i in divided], divisor)
+                        if scale is not None:
+                            optimizer.defer_grad_scale(torch.tensor(scale, device=device))
+                        optimizer.skip_next_step_if(torch.tensor(False, device=device))
+                        optimizer.step()
+                        optimizer.settle_step(False)
+                    results.append(
+                        [p.detach().clone() for p in params]
+                        + [optimizer.state[p][key] for p in params for key in ("exp_avg", "exp_avg_sq")]
+                    )
+                for a, b in zip(*results, strict=True):
+                    assert bitwise_equal(a, b), (divisor, scale, device, use_triton)
+
+
 def test_deferred_grad_scale_is_consumed_once_and_cleared_by_zero_grad():
     """The scale applies to one step only. A scale reaching a later step would move the moments (Adam's first update is
     nearly scale-free, its state is not)."""
@@ -585,6 +627,7 @@ def run(ctx) -> dict:
     record_check(
         checks, "deferred_grad_scale_matches_prescaled_grads", test_deferred_grad_scale_matches_prescaled_grads
     )
+    record_check(checks, "deferred_grad_divide_matches_divided_grads", test_deferred_grad_divide_matches_divided_grads)
     record_check(
         checks,
         "deferred_grad_scale_is_consumed_once_and_cleared_by_zero_grad",

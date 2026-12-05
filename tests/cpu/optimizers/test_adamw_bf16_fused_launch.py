@@ -521,10 +521,19 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         "index_table": "*i64",
         "hparam_table": "*fp32",
         "num_tensors": "i32",
+        "grad_divisor_reciprocal": "fp32",
         "grad_scale_ptr": scale_ptr,
         "skip_ptr": "*i1",
         **dict.fromkeys(
-            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
+            (
+                "HAS_GRAD_DIVISOR",
+                "HAS_GRAD_SCALE",
+                "HAS_SKIP",
+                *specialization,
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+            ),
             "constexpr",
         ),
     }
@@ -534,6 +543,7 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         target,
         fused_signature,
         {
+            "HAS_GRAD_DIVISOR": False,
             "HAS_GRAD_SCALE": has_scale,
             "HAS_SKIP": has_skip,
             "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH

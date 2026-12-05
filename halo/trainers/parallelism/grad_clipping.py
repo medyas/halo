@@ -69,6 +69,14 @@ def scale_shards_to_max_norm_(
         torch._foreach_mul_(shards, clip_coefficient(max_norm, total_norm))
 
 
+def find_optimizer_with(trainer, hook: str):
+    """The optimizer ``trainer`` steps, inside accelerate's ``AcceleratedOptimizer``, when it exposes ``hook``; else
+    ``None``, as for a trainer with no optimizer yet."""
+    optimizer = getattr(trainer, "optimizer", None)
+    optimizer = getattr(optimizer, "optimizer", optimizer)
+    return optimizer if hasattr(optimizer, hook) else None
+
+
 def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
     """For a stage whose every parameter is a DTensor, each sharded across exactly one stage's DP group, so the world
     sum of local squared norms is the global one."""
@@ -95,12 +103,13 @@ class GradientClippingMixin:
             )
         require_ep_config(self._ep_config)
 
-        def sync(params: list) -> None:
+        def sync(params: list) -> int:
             # Before the norm, so the clip runs on fully-synced grads and matches on every rank.
-            self._run_deferred_grad_sweep()
+            expert_grad_divisor = self._run_deferred_grad_sweep()
             # EP+TP: TP-average replicated grads first, else norms / the shared expert drift across the TP axis.
             if self.parallelism_config.is_tp_mode:
                 self._sync_tp_replicated_grads(self._non_expert_params(params))
+            return expert_grad_divisor
 
         self.accelerator.clip_grad_norm_ = self._installed_global_norm_clip = self._global_norm_clip(
             "Expert-parallel", sync, defer_to_optimizer=True
@@ -124,9 +133,10 @@ class GradientClippingMixin:
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
 
-    def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
+    def _global_norm_clip(self, path: str, sync: Callable[[list], int | None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
-        coefficient goes to :meth:`_grad_scale_deferring_optimizer` instead of a pass over the grads."""
+        coefficient goes to :meth:`_grad_scale_deferring_optimizer` instead of a pass over the grads. ``sync`` may
+        return the divisor the expert grads still owe the optimizer's step, which the norm takes."""
 
         def clip_grad_norm_(parameters, max_norm, norm_type=2) -> torch.Tensor:
             require_l2(norm_type, path)
@@ -134,8 +144,8 @@ class GradientClippingMixin:
             # Structural, never grad-presence: the sync and the norm issue collectives.
             if not params:
                 return torch.tensor(0.0, device=current_device())
-            sync(params)
-            global_norm = self._compute_global_grad_norm(params)
+            expert_grad_divisor = sync(params) or 1
+            global_norm = self._compute_global_grad_norm(params, expert_grad_divisor=expert_grad_divisor)
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
                 return global_norm
@@ -165,17 +175,18 @@ class GradientClippingMixin:
         """Only an optimizer exposing ``defer_grad_scale`` (AdamWBF16) whose parameters with gradients are exactly the
         clipped ones qualifies; any other set would leave a clipped parameter unclipped or scale one the clip did not
         select."""
-        optimizer = getattr(self, "optimizer", None)
-        optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
-        if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
+        optimizer = find_optimizer_with(self, "defer_grad_scale")
+        if optimizer is None:
             return None
         clipped = {id(p) for p in params if p.grad is not None}
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
 
-    def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
+    def _compute_global_grad_norm(self, params: list[nn.Parameter], *, expert_grad_divisor: int = 1) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
-        never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
+        never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages. The
+        expert grads count as divided by ``expert_grad_divisor``, a power-of-two divide the optimizer's step still owes
+        them, which scales every rounding of the squared norm exactly, as dividing the grads first would."""
         device = current_device()
         norm_sq = {
             name: local_grad_norm_sq(shards, device=device)
@@ -206,6 +217,8 @@ class GradientClippingMixin:
         ep_cfg = self._ep_config
         if ep_cfg is not None:
             expert_norm_sq = norm_sq["expert"]
+            if expert_grad_divisor != 1:
+                expert_norm_sq = expert_norm_sq / expert_grad_divisor**2
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:

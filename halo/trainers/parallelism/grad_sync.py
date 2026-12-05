@@ -20,7 +20,7 @@ from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
-from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
+from halo.trainers.parallelism.grad_clipping import find_optimizer_with, is_clipping_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +74,12 @@ def _deferred_param_classes(
         else:
             sharded.append((name, param))
     return experts, world, sharded
+
+
+def _is_stepping_all(optimizer, params: list[nn.Parameter]) -> bool:
+    """Structural, never grad presence, so every rank of the group decides alike."""
+    stepped = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    return all(id(p) in stepped for p in params)
 
 
 class GradientSyncMixin:
@@ -174,13 +180,14 @@ class GradientSyncMixin:
         grads = [p.grad for p in agree_grad_presence(params)]
         reduce_grads_bucketed(grads, op=dist.ReduceOp.AVG, fp32=self.parallelism_config.fp32_grad_reduce)
 
-    def _run_deferred_grad_sweep(self) -> None:
+    def _run_deferred_grad_sweep(self) -> int:
         """COLLECTIVE, once per optimizer step. Deferred because in-backward hooks would race the EP group's DeepEP
         combine, re-fire per microbatch (PP), or re-fire per nested backward of a reentrant recompute, which the expert
-        divide cannot absorb."""
+        divide cannot absorb. Returns the divisor the expert gradients still owe, which the optimizer's step applies (1
+        when none)."""
         ep_cfg = require_ep_config(self._ep_config)
         if not ep_cfg.runs_post_backward_sweep:
-            return
+            return 1
         # The expert leg (SUM/world_size) is not idempotent: a second pass halves every expert grad.
         if not claim_optimizer_step(self, "_deferred_sweep_last_step"):
             raise RuntimeError(
@@ -197,10 +204,17 @@ class GradientSyncMixin:
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
-            return
+            # grads train with. An optimizer stepping every expert takes it inside its step, sparing a pass over them,
+            # for a power-of-two divisor only: the clip's norm then divides out of the squared norm exactly.
+            graded = [param for param in expert_params if param.grad is not None]
+            optimizer = find_optimizer_with(self, "defer_grad_divide")
+            is_power_of_two = expert_divisor & (expert_divisor - 1) == 0
+            if is_power_of_two and optimizer is not None and _is_stepping_all(optimizer, expert_params):
+                optimizer.defer_grad_divide(graded, expert_divisor)
+                return expert_divisor
+            for param in graded:
+                param.grad.div_(expert_divisor)
+            return 1
 
         if replica_group is not None:
             expert_grads = [p.grad for p in agree_grad_presence(expert_params, replica_group)]
@@ -226,6 +240,7 @@ class GradientSyncMixin:
             )
         replica_grads = [p.grad._local_tensor for p in agree_grad_presence(replica_params, replica_group)]
         reduce_grads_bucketed(replica_grads, op=dist.ReduceOp.AVG, group=replica_group, fp32=fp32)
+        return 1
 
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)`` trainable params in model order: expert FFN shards (SUM over replicas, then the

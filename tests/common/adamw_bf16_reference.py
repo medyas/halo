@@ -20,6 +20,7 @@ from halo.optimizers.adamw_bf16 import (
     AdamWBF16,
     _divisibility,
     _eager_adam_bf16_step,
+    _fp32_reciprocal,
     _fused_update,
     _FusedUpdate,
     _launch_fused,
@@ -261,6 +262,64 @@ def fused_kernel_mismatches(device: str, *, seed_shift: int = 0) -> list[str]:
             for i, (expected, got) in enumerate(zip(oracle[role], fused[role], strict=True)):
                 if not torch.equal(expected, got):
                     mismatches.append(f"scale={grad_scale is not None} {name}[{i}] ({CASE[i][0]} elements)")
+    return mismatches
+
+
+@triton.jit
+def _divide_kernel(grad_ptr, reciprocal, n_elements, BLOCK_SIZE: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    grad = tl.load(grad_ptr + offsets, mask=mask)
+    tl.store(grad_ptr + offsets, (grad.to(tl.float32) * reciprocal).to(grad.dtype), mask=mask)
+
+
+def divide_as_cuda_does_(grad: Tensor, divisor: int) -> None:
+    """``grad.div_(divisor)`` on CUDA. Elsewhere the fused kernel's own product with the fp32 reciprocal, run by Triton's
+    interpreter, whose float arithmetic is not CUDA's: the GPU test holds the kernel to the real ``div_``."""
+    if grad.is_cuda:
+        grad.div_(divisor)
+    elif grad.numel():
+        _divide_kernel[(triton.cdiv(grad.numel(), SR_BLOCK_SIZE),)](
+            grad, _fp32_reciprocal(divisor), grad.numel(), BLOCK_SIZE=SR_BLOCK_SIZE
+        )
+
+
+def grad_divisor_mismatches(device: str) -> list[str]:
+    """Step :data:`CASE` three times through the fused kernel with a deferred divide and through the oracle on grads
+    divided in place first, at a divisor exact in bf16 and one that is not, with and without a clip scale. Names each
+    differing output, and a fused step that wrote its divide into the grads."""
+    mismatches = []
+    for divisor in (3, 2):
+        oracle, fused = _case_tensors(device), _case_tensors(device)
+        for grad in oracle[1]:
+            divide_as_cuda_does_(grad, divisor)
+        undivided = [grad.clone() for grad in fused[1]]
+        for grad_scale in (None, torch.tensor(0.3, device=device), None):
+            launches: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+            for i, (n, step, wd, _aligned) in enumerate(CASE):
+                bc2_sqrt = math.sqrt(1.0 - BETAS[1] ** step)
+                step_size = LR / (1.0 - BETAS[0] ** step)
+                seed = sr_seed_pair(_SR_KEY, step, sr_param_index(f"p{i}"))[0]
+                tensors = tuple(role[i] for role in fused)
+                hparams = (BETAS[0], BETAS[1], step_size, bc2_sqrt, EPS, 1.0 - LR * wd, 1.0 - BETAS[0], 1.0 - BETAS[1])
+                if n:
+                    update = _FusedUpdate(tensors[0], tensors, hparams, seed, _divisibility(tensors), divisor)
+                    launches[update.group_key].append(update)
+                per_parameter_step(
+                    *(role[i] for role in oracle), step_size, bc2_sqrt, EPS, 1.0 - LR * wd, *BETAS, seed, grad_scale
+                )
+            for live in launches.values():
+                index, hparams, num_programs = _launch_tables(live)
+                _launch_fused(
+                    live, index.to(device), hparams.to(device), num_programs, grad_scale, None, _MAX_TENSORS_PER_LAUNCH
+                )
+            for role, name in ((0, "param"), (2, "exp_avg"), (3, "exp_avg_sq")):
+                for i, (expected, got) in enumerate(zip(oracle[role], fused[role], strict=True)):
+                    if not torch.equal(expected, got):
+                        mismatches.append(f"divisor={divisor} scale={grad_scale is not None} {name}[{i}]")
+        for i, (expected, got) in enumerate(zip(undivided, fused[1], strict=True)):
+            if not torch.equal(expected, got):
+                mismatches.append(f"divisor={divisor}: the fused step changed grad[{i}]")
     return mismatches
 
 

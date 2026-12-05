@@ -27,7 +27,7 @@ class _EPTrainer(GradientClippingMixin):
     def _run_deferred_grad_sweep(self) -> None:
         pass
 
-    def _compute_global_grad_norm(self, params) -> torch.Tensor:
+    def _compute_global_grad_norm(self, params, *, expert_grad_divisor: int = 1) -> torch.Tensor:
         return torch.linalg.vector_norm(
             torch.stack([torch.linalg.vector_norm(p.grad, dtype=torch.float32) for p in params])
         )
