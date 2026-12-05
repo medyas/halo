@@ -1,7 +1,8 @@
-"""Gemma 4's text attention (per-head q/k/v RMSNorms and rotary) and its MoE decoder layer's sandwich norms and residual
-adds on fused kernels, bit for bit what upstream computes over torch's fused RMSNorm. An input off CUDA or in fp64, a norm
-off torch's fused RMSNorm, a weight left sharded, or a form the load-time self-check finds off upstream's bits runs
-upstream's own forward; ``HALO_GEMMA4_HEAD_NORM_ROTARY=0`` and ``HALO_GEMMA4_SANDWICH_NORMS=0`` leave upstream's."""
+"""Gemma 4's text attention (per-head q/k/v RMSNorms and rotary), its MoE decoder layer's sandwich norms and residual
+adds, and its router's per-expert scale on fused kernels, bit for bit what upstream computes over torch's fused RMSNorm.
+An input off CUDA or in fp64, a norm off torch's fused RMSNorm, a weight left sharded, or a form the load-time self-check
+finds off upstream's bits runs upstream's own ops; ``HALO_GEMMA4_HEAD_NORM_ROTARY=0``, ``HALO_GEMMA4_SANDWICH_NORMS=0``
+and ``HALO_GEMMA4_ROUTER_KERNELS=0`` leave upstream's."""
 
 import functools
 import logging
@@ -20,6 +21,7 @@ from halo.kernels.head_norm_rotary import (
     key_value_rms_norm_rotary,
     warm_head_norm_rotary_kernels,
 )
+from halo.kernels.index_gather import index_gather, warm_index_gather
 from halo.kernels.sandwich_norms import (
     attention_residual_norms,
     feed_forward_residual_norms,
@@ -37,6 +39,7 @@ logger = logging.getLogger(__name__)
 # The forwards transformers ships, before apply_gemma4_patches replaces them.
 UPSTREAM_ATTENTION_FORWARD = gemma4_modeling.Gemma4TextAttention.forward
 UPSTREAM_DECODER_FORWARD = gemma4_modeling.Gemma4TextDecoderLayer.forward
+UPSTREAM_ROUTER_FORWARD = gemma4_modeling.Gemma4TextRouter.forward
 
 _UPSTREAM_PARAMETERS = (
     "self",
@@ -69,6 +72,8 @@ _SANDWICH_MISMATCH_ATTR = "_halo_sandwich_norms_mismatch"
 _ATTENTION_NORMS = ("post_attention_layernorm", "pre_feedforward_layernorm", "pre_feedforward_layernorm_2")
 _FEED_FORWARD_NORMS = ("post_feedforward_layernorm_1", "post_feedforward_layernorm_2", "post_feedforward_layernorm")
 _SANDWICH_NORMS = _ATTENTION_NORMS + _FEED_FORWARD_NORMS
+_UPSTREAM_ROUTER_PARAMETERS = ("self", "hidden_states")
+_ROUTER_PATCHED_ATTR = "_halo_router_kernels"
 _attention_side_norms = operator.attrgetter(*_ATTENTION_NORMS)
 _feed_forward_side_norms = operator.attrgetter(*_FEED_FORWARD_NORMS)
 # On a layer: its _NormVerdict, which reads nothing a step changes.
@@ -560,6 +565,31 @@ def warm_gemma4_sandwich_norm_kernels(model: nn.Module) -> None:
     _route_sandwich_mismatches_upstream(forms)
 
 
+def _router_forward(self, hidden_states):
+    """``Gemma4TextRouter.forward`` (transformers ~5.24) with the per-expert scale gathered by :func:`index_gather`, whose
+    backward sums each expert's gradient as torch's does, on a program per expert."""
+    hidden_states = self.norm(hidden_states)
+    hidden_states = hidden_states * self.scale * self.scalar_root_size
+    expert_scores = self.proj(hidden_states)
+    router_probabilities = nn.functional.softmax(expert_scores, dim=-1, dtype=torch.float32)
+    top_k_weights, top_k_index = torch.topk(router_probabilities, k=self.config.top_k_experts, dim=-1)
+    top_k_weights /= top_k_weights.sum(dim=-1, keepdim=True)
+    top_k_weights = top_k_weights * index_gather(self.per_expert_scale, top_k_index)
+    return router_probabilities, top_k_weights, top_k_index
+
+
+def warm_gemma4_router_kernels(model: nn.Module) -> None:
+    """Compile the per-expert scale's gather backward for each CUDA router of ``model``, at every compute dtype of its
+    scale, and hold it to torch's bits. Rank-local, no collective, as the head-norm self-check."""
+    forms = set()
+    for module in model.modules():
+        if isinstance(module, gemma4_modeling.Gemma4TextRouter) and module.per_expert_scale.device.type == "cuda":
+            scale = module.per_expert_scale
+            forms.update((scale.device, dtype, scale.numel()) for dtype in _compute_dtypes(scale.dtype))
+    for device, dtype, entries in sorted(forms, key=str):
+        warm_index_gather(device, dtype, entries)
+
+
 def _install_head_norm_rotary() -> None:
     attention = gemma4_modeling.Gemma4TextAttention
     stock = attention.forward
@@ -614,9 +644,23 @@ def _install_sandwich_norms() -> None:
         logger.info("Patched Gemma4TextDecoderLayer.forward onto the fused sandwich-norm kernels")
 
 
+def _install_router_kernels() -> None:
+    router = gemma4_modeling.Gemma4TextRouter
+    if getattr(router.forward, _ROUTER_PATCHED_ATTR, False):
+        return
+    verify_upstream_parameters(router.forward, _UPSTREAM_ROUTER_PARAMETERS, "_router_forward")
+    setattr(_router_forward, _ROUTER_PATCHED_ATTR, True)
+    patch_layer_forward(router, _router_forward)
+    register_kernel_warmup(warm_gemma4_router_kernels)
+    if is_global_main_process():
+        logger.info("Patched Gemma4TextRouter.forward onto the per-expert scale's gather kernel")
+
+
 def apply_gemma4_patches() -> None:
     """Idempotent."""
     if env_flag("HALO_GEMMA4_HEAD_NORM_ROTARY", True):
         _install_head_norm_rotary()
     if env_flag("HALO_GEMMA4_SANDWICH_NORMS", True):
         _install_sandwich_norms()
+    if env_flag("HALO_GEMMA4_ROUTER_KERNELS", True):
+        _install_router_kernels()

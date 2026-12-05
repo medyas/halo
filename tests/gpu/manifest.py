@@ -613,6 +613,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_rms_norm_weight_grad.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "gemma4"), timeout=900
     ),
+    "kernels/test_index_gather.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe", "gemma4"), timeout=900),
     "kernels/test_score_softmax.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "gemma4"), timeout=900),
     "kernels/test_softcapped_cross_entropy.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "gemma4"), timeout=900

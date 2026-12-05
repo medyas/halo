@@ -73,6 +73,14 @@ The warm-up compiles the kernel for each compute dtype and width the layers reac
 
 `tests/gpu/kernels/test_rms_norm_weight_grad.py` holds it to torch in raw bits at the 26B-A4B row's shapes at 1k, 4k and 16k tokens, on partial tiles, signed zeros and non-finite values, in bf16, fp16 and fp32, and through both callers. On one B300 the sliding query norm at 4,096 tokens takes about 49 µs against torch's 150 to 190 µs, and the global query norm about 120 µs against 300 µs. Each call costs about 6 µs more host time than torch's.
 
+## Router scale gradient
+
+The router scales each token's top-k weights by `per_expert_scale[top_k_index]`. torch computes that gather's backward with its sorted index-put kernel: a stable sort of the indices, then one warp per run of an expert's slots, in which lane `L` sums slots `L`, `L + 32`, ... of the whole 32-slot passes, a shuffle tree sums the lanes, lane 0 adds the remaining slots in order, and the zeroed gradient adds the total. One warp scans each expert's whole run, so the step waits on the most-routed expert: at 4,096 tokens and top 8 on one B300 the backward took 180 to 360 µs per layer.
+
+The patched `Gemma4TextRouter.forward` gathers through `index_gather` (`halo/kernels/index_gather.py`), whose backward sorts the indices as narrow keys and runs a Triton program per expert over the same lanes, tree and tail, about 35 to 40 µs per layer at 4,096 tokens. The warm-up checks each compute dtype of each router's scale against torch's backward on a seeded probe with runs shorter than a warp, of whole passes and with tails, in raw bits at that dtype and in fp32, then loads torch's sort for each size class. A form that differs keeps torch's backward with a warning, as does a scale held as a tensor subclass. A changed upstream signature raises at load. `HALO_GEMMA4_ROUTER_KERNELS=0` leaves upstream's forward ([Configuration Reference](../reference/configuration-reference.md#environment-variables)).
+
+`tests/gpu/kernels/test_index_gather.py` holds it to torch in raw bits at the 26B-A4B router's shape at 1k, 4k and 16k tokens under uniform, skewed and single-expert routing, on signed zeros and non-finite gradients, in bf16, fp16 and fp32, and through the whole router against upstream's.
+
 ## Why TP and CP aren't supported
 
 Gemma 4 attention uses two patterns that need bespoke wrappers:
