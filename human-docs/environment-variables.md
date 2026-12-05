@@ -93,6 +93,8 @@ the default.
     attention.
   - `HALO_GEMMA4_SANDWICH_NORMS=0`: the norms and residual adds around the
     attention and feed-forward of Gemma 4's MoE layers.
+  - `HALO_NORM_WEIGHT_GRAD_KERNEL=0`: the norm weight gradients under those two
+    Gemma 4 kernels, which go back to torch's own kernel.
   - `HALO_SOFTCAPPED_HEAD=0`: the fused cross-entropy of Gemma 4's softcapped
     head.
   - `HALO_FUSED_GLOBAL_SOFTMAX=0`: the fused softmax of the matmul attention

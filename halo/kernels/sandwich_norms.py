@@ -391,10 +391,12 @@ class _AttentionResidualNorms(torch.autograd.Function):
             grad_sum, rows,
         )  # fmt: skip
         # The post-attention norm's backward is torch's own over the summed gradient, as upstream's add hands it on.
-        attention_grad, post_weight_grad = torch.ops.aten._fused_rms_norm_backward(
-            grad_sum, attention, [width], rstd[0].view(-1, 1), post_weight, [True, ctx.needs_input_grad[2]]
+        attention_grad, _ = torch.ops.aten._fused_rms_norm_backward(
+            grad_sum, attention, [width], rstd[0].view(-1, 1), post_weight, [True, False]
         )
-        pre_weight_grad = experts_weight_grad = None
+        post_weight_grad = pre_weight_grad = experts_weight_grad = None
+        if ctx.needs_input_grad[2]:
+            post_weight_grad = rms_norm_weight_grad(grad_sum, attention, rstd[0], post_weight, width)
         if ctx.needs_input_grad[3]:
             pre_weight_grad = rms_norm_weight_grad(grads[2], hidden, rstd[1], pre_weight, width)
         if ctx.needs_input_grad[4]:
