@@ -16,6 +16,12 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu, is_hopper_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
+from halo.kernels.score_softmax import (
+    find_score_softmax_mismatch,
+    score_softmax_backward,
+    score_softmax_forward,
+    supports_score_softmax,
+)
 from halo.log import warn_once
 from halo.models.attention.causal_matmul import (
     causal_matmul_attention,
@@ -83,6 +89,9 @@ _compiled_flex = torch.compile(flex_attention, dynamic=True)
 _warmed_deterministic: bool | None = None
 
 _warned_unwarmed_calls: set[tuple] = set()
+
+# The first fused score-softmax form the warm-up's probe found off torch's bits, which keeps matmul attention unfused.
+_global_softmax_mismatch: str | None = None
 
 
 def _pad_to_tile(length: int) -> int:
@@ -226,6 +235,15 @@ def _block_sparse_attention(
     return out[:, :, :q_len].transpose(1, 2).contiguous()
 
 
+def _score_matmul_grads(
+    ctx, query: torch.Tensor, key_t: torch.Tensor, grad: torch.Tensor
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """The score GEMM's input gradients from its 16-bit output gradient."""
+    grad_query = torch.bmm(grad, key_t.transpose(1, 2)) if ctx.needs_input_grad[0] else None
+    grad_key_t = torch.bmm(query.transpose(1, 2), grad) if ctx.needs_input_grad[1] else None
+    return grad_query, grad_key_t
+
+
 class _Fp32ScoreMatmul(torch.autograd.Function):
     """In at least fp32 at 16-bit GEMM speed (upcast inputs would run an fp32 GEMM, ~18x slower at Gemma 4's shapes).
     :func:`bmm_fp32` has no derivative on that path, hence the explicit backward."""
@@ -238,10 +256,28 @@ class _Fp32ScoreMatmul(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         query, key_t = ctx.saved_tensors
-        grad = grad.to(query.dtype)
-        grad_query = torch.bmm(grad, key_t.transpose(1, 2)) if ctx.needs_input_grad[0] else None
-        grad_key_t = torch.bmm(query.transpose(1, 2), grad) if ctx.needs_input_grad[1] else None
-        return grad_query, grad_key_t
+        return _score_matmul_grads(ctx, query, key_t, grad.to(query.dtype))
+
+
+class _FusedScoreSoftmax(torch.autograd.Function):
+    """:class:`_Fp32ScoreMatmul`'s GEMMs with the score-sized passes between them and the value GEMM (scale, mask
+    fill, softmax and bf16 cast; their backward) each one bitwise kernel. The fp32 scores turn into the saved
+    probabilities in place, so a call holds the bytes ``MATMUL_GLOBAL_BUDGET_BYTES`` counts and no transient fp32
+    copy."""
+
+    @staticmethod
+    def forward(ctx, query, key_t, mask, q_len, scaling):
+        probs = bmm_fp32(query, key_t)
+        weights = score_softmax_forward(probs, mask, q_len, scaling)
+        ctx.save_for_backward(query, key_t, probs, mask)
+        ctx.q_len, ctx.scaling = q_len, scaling
+        return weights
+
+    @staticmethod
+    def backward(ctx, grad):
+        query, key_t, probs, mask = ctx.saved_tensors
+        grad = score_softmax_backward(grad, probs, mask, ctx.q_len, ctx.scaling)
+        return *_score_matmul_grads(ctx, query, key_t, grad), None, None, None
 
 
 def _matmul_global_attention(
@@ -264,25 +300,28 @@ def _matmul_global_attention(
     q = query.reshape(batch * kv_heads, group * q_len, dim)
     k = key.reshape(batch * kv_heads, kv_len, dim)
     q, k = to_autocast_dtype(q, k)  # bmm's out_dtype form falls through autocast
-    scores = _Fp32ScoreMatmul.apply(q, k.transpose(1, 2))
-    if scaling != 1.0:
-        scores.mul_(scaling)
-    scores = scores.view(batch, kv_heads, group, q_len, kv_len)
-    if causal:
-        allowed = torch.ones(q_len, kv_len, dtype=torch.bool, device=query.device).tril()
-    elif attention_mask is not None:
-        allowed = (
+    masked = None
+    if attention_mask is not None and not causal:
+        masked = (
             attention_mask[:, :, None]
             if attention_mask.shape[1] == 1
             else attention_mask.view(batch, kv_heads, group, q_len, kv_len)
         )
+    if (causal or masked is not None) and _fuses_global_softmax(q, query.dtype, kv_len, scaling):
+        mask = None if causal else masked.expand(batch, kv_heads, group, q_len, kv_len)
+        weights = _FusedScoreSoftmax.apply(q, k.transpose(1, 2), mask, q_len, scaling)
     else:
-        allowed = None
-    if allowed is not None:
-        scores = scores.masked_fill(~allowed, torch.finfo(scores.dtype).min)
-    # Rebound, so the fp32 logits are freed before the 16-bit copy of the weights is made.
-    scores = torch.softmax(scores, dim=-1)
-    out = torch.matmul(scores.to(query.dtype).view(batch, kv_heads, group * q_len, kv_len), value)
+        scores = _Fp32ScoreMatmul.apply(q, k.transpose(1, 2))
+        if scaling != 1.0:
+            scores.mul_(scaling)
+        scores = scores.view(batch, kv_heads, group, q_len, kv_len)
+        allowed = torch.ones(q_len, kv_len, dtype=torch.bool, device=query.device).tril() if causal else masked
+        if allowed is not None:
+            scores = scores.masked_fill(~allowed, torch.finfo(scores.dtype).min)
+        # Rebound, so the fp32 logits are freed before the 16-bit copy of the weights is made.
+        scores = torch.softmax(scores, dim=-1)
+        weights = scores.to(query.dtype)
+    out = torch.matmul(weights.view(batch, kv_heads, group * q_len, kv_len), value)
     return out.view(batch, heads, q_len, dim).transpose(1, 2).contiguous()
 
 
@@ -622,6 +661,23 @@ def uses_short_sliding_attention() -> bool:
     return env_flag("HALO_SHORT_SLIDING_ATTENTION", False)
 
 
+def uses_fused_global_softmax() -> bool:
+    """Default on: matmul attention's scale, mask fill, softmax and casts run as bitwise Triton kernels."""
+    return env_flag("HALO_FUSED_GLOBAL_SOFTMAX", True)
+
+
+def _fuses_global_softmax(q: torch.Tensor, weights_dtype: torch.dtype, kv_len: int, scaling: float) -> bool:
+    return (
+        uses_fused_global_softmax()
+        and _global_softmax_mismatch is None
+        and q.is_cuda
+        and torch.version.hip is None
+        and q.dtype == weights_dtype == torch.bfloat16
+        and scaling > 0
+        and supports_score_softmax(kv_len)
+    )
+
+
 def resolve_flex_sliding_attn_implementation(model_config, attn_implementation: str) -> str:
     """Taken where the run resolved to ``sdpa`` on CUDA for a model with sliding-window layers or a head wider than
     flash runs. Plain SDPA stays for a model whose every call carries what these kernels are not given (GptOss's sinks,
@@ -665,6 +721,26 @@ def _warm_global_layer_kernels(model: torch.nn.Module, *, dtype: torch.dtype, de
         warm_causal_matmul_kernels(dtype=dtype, device=device)
 
 
+def _warm_global_softmax_kernels(model: torch.nn.Module, *, device: torch.device) -> None:
+    """The fused score-softmax kernels at each scale a matmul-attention call reaches, held to torch's bits on a seeded
+    probe (another GPU or build may round otherwise): a form off them sends every later call to the unfused ops."""
+    global _global_softmax_mismatch
+    scales = {
+        call.head_dim**-0.5 if call.scaling is None else call.scaling
+        for call in attention_calls(model)
+        if call.window is None and call.head_dim == call.v_head_dim and _uses_mem_efficient_sdpa_only(call.head_dim)
+    }
+    for scale in sorted(scale for scale in scales if scale > 0):
+        mismatch = find_score_softmax_mismatch(device, scale)
+        if mismatch is not None:
+            _global_softmax_mismatch = mismatch
+            logger.warning(
+                f"Matmul attention runs its unfused softmax: the fused score-softmax kernels' {mismatch} differs from "
+                f"torch's on {device} at scale {scale}. Training proceeds bit for bit, without the fused passes' speed."
+            )
+            return
+
+
 def _warm_short_sliding_kernels(model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device) -> None:
     """FA3's kernels for each sliding call a row no longer than its window takes there, at a row of the window's
     length, so no rank loads them mid-step. FlexAttention serves those rows on the masked calls' warmed graphs."""
@@ -703,6 +779,8 @@ def warm_flex_sliding_kernels(
         _warm_global_layer_kernels(model, dtype=dtype, device=cuda)
     if cuda is not None and uses_short_sliding_attention():
         _warm_short_sliding_kernels(model, dtype=dtype, device=cuda)
+    if cuda is not None and dtype == torch.bfloat16 and torch.version.hip is None and uses_fused_global_softmax():
+        _warm_global_softmax_kernels(model, device=cuda)
     calls = flex_attention_calls(model)
     if not calls:  # no graph for a later mode to miss
         return

@@ -362,6 +362,7 @@ Halo's fused kernels, the MoE ones, the hyper-connection ones and the flex-slidi
 - **Fused GLU** (`halo/kernels/fused_glu.py`, every expert and dense-MLP combine, grouped and loop paths alike): `HALO_FUSED_GLU=0` runs each combine through its eager form on CUDA too, and the EP layers' construction lines read `glu_combine=eager`. On CPU tensors, and for an activation the kernels do not compute exactly, the eager form runs anyway.
 - **Hyper-connection kernels** (`halo/kernels/hyper_connection.py`, GLM-5 Next and DeepSeek-V4): `HALO_HC_KERNELS=0` runs upstream's forwards unpatched.
 - **Gated-residual kernels** (`halo/kernels/gated_residual.py`, Qwen3.8-Flash-Next): `HALO_GATED_RESIDUAL_KERNELS=0` runs upstream's forward.
+- **Fused score softmax** (`halo/kernels/score_softmax.py`, the passes between the two GEMMs of matmul attention on wide-head global layers such as Gemma 4's): `HALO_FUSED_GLOBAL_SOFTMAX=0` runs torch's ops. A form the warm-up's probe finds off torch's bits already runs them, with a warning.
 - **Head-norm rotary kernels** (`halo/kernels/head_norm_rotary.py`, Gemma 4's attention): `HALO_GEMMA4_HEAD_NORM_ROTARY=0` runs upstream's forward.
 - **Sandwich-norm kernels** (`halo/kernels/sandwich_norms.py`, Gemma 4's MoE decoder layers): `HALO_GEMMA4_SANDWICH_NORMS=0` runs upstream's forward.
 - **Native RMSNorm** (a Liger role): `liger_kernel_config: {rms_norm: false}` keeps the family's own norm, and `use_liger_kernel: false` turns off every Liger role.
