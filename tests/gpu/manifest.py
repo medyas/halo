@@ -614,6 +614,8 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_softcapped_cross_entropy.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "gemma4"), timeout=900
     ),
+    # One rank of the single-group EP clip, run without launching EP, so no parallelism-axis marker.
+    "kernels/test_tensor_norms.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_family_kernel_stack_numerics.py": TestSpec(
         nproc=1,
         markers=("gpu", "full", "1gpu", "moe", *_family_markers(_TINY_MOE_FAMILIES)),

@@ -131,6 +131,7 @@ changes.
 | `halo/models/upstream/seq_cls_heads.py` | `agent-docs/training-methods/classification.md`, `agent-docs/training-methods/reward-modeling.md` |
 | `halo/model_loading/tokenizer_setup.py`, `halo/models/introspection/context_window.py` | `agent-docs/reference/configuration-reference.md`; the vocabulary grow also `agent-docs/reference/checkpoints.md`, `agent-docs/optimization/peft.md`; the kept eos list also `agent-docs/data/collators.md`; the effort-template refusal also `agent-docs/data/dataset-formats.md` |
 | `halo/model_loading/buffer_repair.py`, `halo/model_loading/finalization.py`, `halo/models/kernel_warmups.py` | `agent-docs/models/README.md`, `agent-docs/models/adding-a-model.md` |
+| `halo/kernels/tensor_norms.py` | `agent-docs/reference/trainer-architecture.md` (EP-aware gradient clipping), `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `human-docs/environment-variables.md` |
 | `halo/kernels/hub_kernel_dispatch.py` | `agent-docs/models/README.md`, `agent-docs/models/qwen3_5.md` |
 | `halo/kernels/fla_launch.py` | `agent-docs/models/qwen3_5.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/kernels/gated_delta_backward.py` | `agent-docs/models/qwen3_5.md`, `agent-docs/reference/troubleshooting.md` |

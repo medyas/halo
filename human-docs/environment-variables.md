@@ -97,6 +97,8 @@ the default.
     head.
   - `HALO_FUSED_GLOBAL_SOFTMAX=0`: the fused softmax of the matmul attention
     on Gemma 4's global layers.
+  - `HALO_GRAD_NORM_KERNEL=0`: the per-tensor gradient norms of the EP, TP and
+    pipeline-parallel clips, which go back to `torch._foreach_norm`.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
     run of such a model on more than one GPU needs it too.

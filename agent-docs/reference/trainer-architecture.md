@@ -354,7 +354,14 @@ norms. The EP and TP clips share one norm, `_compute_global_grad_norm`:
 - Multiple EP groups: no replica reduce. Every multi-group topology defers, and the clip runs the
   deferred sweep before the norm, so the replicas already hold identical expert grads.
 
-Then `global_norm = sqrt(expert_norm_sq + other_norm_sq)` sets the clip. Every clip derives one
+Then `global_norm = sqrt(expert_norm_sq + other_norm_sq)` sets the clip. Each bucket's squared norm
+(`local_grad_norm_sq`) takes its per-tensor norms from `tensor_l2_norms` (`halo/kernels/tensor_norms.py`), which
+returns `torch._foreach_norm(shards, dtype=float32)`'s bits. On a list torch fast-paths as one (contiguous CUDA bf16 on
+one device), it reproduces torch 2.11's chunk functor and cleanup: per-thread fma order, the block's shuffle tree, the
+strided chunk sum and an IEEE square root. It does so in one launch per lane mapping and one cleanup, where torch
+launches once per 320 chunks. On 2x B300 at 12.6B parameters per rank that cuts the norm from 10.9 to 3.5 ms a step.
+Every other list takes torch's op. So does a GPU whose first-call self-check, which also compiles all four kernel forms,
+finds a bit off torch's, with a warning, and `HALO_GRAD_NORM_KERNEL=0`. Every clip derives one
 device-resident coefficient,
 `clip_coefficient` (`halo/trainers/parallelism/grad_clipping.py`), and refuses any `norm_type` but 2 (`require_l2`).
 The EP clip refuses to install on a model with no EP layers.
