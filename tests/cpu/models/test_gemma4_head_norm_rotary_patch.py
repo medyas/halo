@@ -1,8 +1,11 @@
 #!/usr/bin/env python
 """The Gemma 4 head-norm rotary patch reaches Gemma 4 alone, the knob leaves upstream's attention alone, a model off CUDA
-runs upstream's own forward, and the replacement forward, over eager forms of the kernels, is upstream's bit for bit on
-the sliding, global (keys as values), KV-shared and cached paths. The kernels' numerics are the GPU suite's."""
+or a norm the kernels cannot read runs upstream's own forward, the replacement forward, over eager forms of the kernels,
+is upstream's bit for bit on the sliding, global (keys as values), KV-shared and cached paths, and the warm-up plans
+exactly the kernel forms those paths reach. The kernels' numerics are the GPU suite's."""
 
+import copy
+import logging
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,11 +13,16 @@ import pytest
 import torch
 import transformers
 import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
+from torch import nn
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from torch.distributed.tensor import Shard, distribute_tensor
 from transformers import Gemma4TextConfig
 
+from halo.kernels.head_norm_rotary import HeadNormLaunch
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.families import gemma4
 from halo.models.families.gemma4 import _PATCHED_ATTR, UPSTREAM_ATTENTION_FORWARD, apply_gemma4_patches
+from tests.common.distributed import fake_process_group_mesh
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 _ATTENTION = gemma4_modeling.Gemma4TextAttention
@@ -69,17 +77,108 @@ def test_a_moved_upstream_signature_fails_at_load(monkeypatch):
         apply_gemma4_patches()
 
 
-def test_an_input_on_cuda_takes_the_replacement(monkeypatch):
-    """The dispatch alone, on stand-ins: the replacement runs on GPU in the kernel suite."""
+def _stand_in_dispatch(monkeypatch):
+    """The installed forward over stand-ins that name the path taken: the replacement runs on GPU in the kernel suite."""
     monkeypatch.setattr(_ATTENTION, "forward", lambda self, hidden_states, *args, **kwargs: "upstream")
     monkeypatch.setattr(gemma4, "_fused_attention_forward", lambda self, hidden_states, *args, **kwargs: "fused")
     monkeypatch.setattr(gemma4, "verify_upstream_parameters", lambda *args: None)
+    monkeypatch.setattr(gemma4, "_refusals_logged", set())
     apply_gemma4_patches()
-    forward = _ATTENTION.forward
-    assert forward(None, SimpleNamespace(is_cuda=False, dtype=torch.bfloat16)) == "upstream"
-    assert forward(None, SimpleNamespace(is_cuda=True, dtype=torch.bfloat16)) == "fused"
-    assert forward(None, SimpleNamespace(is_cuda=True, dtype=torch.float32)) == "fused"
-    assert forward(None, SimpleNamespace(is_cuda=True, dtype=torch.float64)) == "upstream"
+    return _ATTENTION.forward
+
+
+def _hidden(dtype: torch.dtype = torch.bfloat16, *, is_cuda: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(is_cuda=is_cuda, dtype=dtype, device=torch.device("cpu"))
+
+
+def _attentions(overrides: dict) -> list[nn.Module]:
+    model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"], overrides=overrides)
+    return [module for module in model.modules() if isinstance(module, _ATTENTION)]
+
+
+def test_an_input_on_cuda_takes_the_replacement(monkeypatch):
+    forward = _stand_in_dispatch(monkeypatch)
+    attention = _attentions(_GEOMETRIES["keys_as_values"])[0]
+    assert forward(attention, _hidden(is_cuda=False)) == "upstream"
+    assert forward(attention, _hidden()) == "fused"
+    assert forward(attention, _hidden(torch.float32)) == "fused"
+    assert forward(attention, _hidden(torch.float64)) == "upstream"
+
+
+def _shard_norm_weight(attention: nn.Module, name: str, mesh) -> None:
+    """``name``'s weight as FSDP2 leaves a norm that is its own unit outside its forward: a DTensor shard."""
+    norm = getattr(attention, name)
+    norm.weight = nn.Parameter(distribute_tensor(norm.weight.detach(), mesh, [Shard(0)], src_data_rank=None))
+
+
+@pytest.mark.parametrize("name", ["q_norm", "k_norm"])
+def test_a_sharded_norm_weight_runs_upstream_logged_once(monkeypatch, caplog, name):
+    """Upstream's forward runs the norm's own, whose pre-forward all-gather the kernels would skip."""
+    forward = _stand_in_dispatch(monkeypatch)
+    attentions = _attentions(_GEOMETRIES["value_projection"])
+    with fake_process_group_mesh(0, 2) as mesh:
+        for attention in attentions:
+            _shard_norm_weight(attention, name, mesh)
+        with caplog.at_level(logging.WARNING, logger=gemma4.__name__):
+            assert [forward(attention, _hidden()) for attention in attentions] == ["upstream"] * len(attentions)
+    warnings = [record.getMessage() for record in caplog.records if record.name == gemma4.__name__]
+    assert warnings == [
+        f"Gemma4TextAttention runs upstream's forward where {name}.weight is a DTensor, not a plain Parameter, "
+        "outside the norm's own forward"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("norm_unit", "norm_unsharded", "refused"),
+    [
+        pytest.param(False, False, False, id="layer_unit"),
+        pytest.param(True, True, False, id="norm_unit_unsharded_with_its_layer"),
+        pytest.param(True, False, True, id="norm_unit_left_sharded"),
+    ],
+)
+def test_fsdp2_unsharded_weights_take_the_kernels(norm_unit, norm_unsharded, refused):
+    """Real ``fully_shard`` under a bf16 policy: a layer unit's unsharded norms are plain Parameters the kernels read; a
+    norm that is its own unit stays a DTensor until its own unshard, which a layer pre-hook gives a mixed-dtype split."""
+    model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"], overrides=_GEOMETRIES["value_projection"])
+    policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
+    with fake_process_group_mesh(0, 2) as mesh:
+        for layer in model.model.layers:
+            if norm_unit:
+                fully_shard(layer.self_attn.q_norm, mesh=mesh, mp_policy=policy)
+            fully_shard(layer, mesh=mesh, mp_policy=policy)
+        verdicts = []
+        for layer in model.model.layers:
+            layer.unshard()
+            if norm_unsharded:
+                layer.self_attn.q_norm.unshard()
+            verdicts.append(gemma4._kernel_refusal(layer.self_attn, torch.device("cpu")))
+    if refused:
+        assert all(verdict is not None and verdict.startswith("q_norm.weight is a DTensor") for verdict in verdicts)
+    else:
+        assert verdicts == [None] * len(verdicts)
+
+
+def test_a_norm_weight_of_another_shape_runs_upstream(monkeypatch):
+    forward = _stand_in_dispatch(monkeypatch)
+    attention = _attentions(_GEOMETRIES["keys_as_values"])[0]
+    attention.k_norm.weight = nn.Parameter(attention.k_norm.weight.detach()[: attention.head_dim // 2].clone())
+    assert forward(attention, _hidden()) == "upstream"
+
+
+def test_upstream_never_scales_values_and_a_scaled_one_runs_upstream(monkeypatch):
+    """The keys-as-values kernel writes the values without a weight: upstream builds ``v_norm`` with none, and a
+    scaled one leaves the kernels."""
+    forward = _stand_in_dispatch(monkeypatch)
+    attentions = [
+        attention
+        for geometry in _GEOMETRIES.values()
+        for attention in _attentions(geometry)
+        if not attention.is_kv_shared_layer
+    ]
+    assert attentions and not any(attention.v_norm.with_scale for attention in attentions)
+    shared = next(attention for attention in attentions if attention.v_proj is None)
+    shared.v_norm = gemma4_modeling.Gemma4RMSNorm(shared.head_dim, with_scale=True)
+    assert forward(shared, _hidden()) == "upstream"
 
 
 def _eager_norm_rotary(heads, eps, weight=None, cos=None, sin=None):
@@ -174,6 +273,95 @@ def test_a_model_off_cuda_runs_upstream(monkeypatch):
         assert _identical(_trace(_GEOMETRIES["keys_as_values"], torch.float32), stock)
 
 
+def _recorded_launches(model: nn.Module, autocast_dtype: torch.dtype | None = None) -> set[HeadNormLaunch]:
+    """The kernel forms one forward and backward of ``model`` reach through the replacement, on eager kernels."""
+    seen = set()
+
+    def heads(x, head_dim, eps, weight=None, cos=None, sin=None):
+        seen.add(HeadNormLaunch(x.dtype, _dtype(weight), _dtype(cos), head_dim, False))
+        return _eager_heads(x, head_dim, eps, weight, cos, sin)
+
+    def keys_and_values(x, head_dim, eps, weight, cos, sin, values_eps):
+        seen.add(HeadNormLaunch(x.dtype, _dtype(weight), _dtype(cos), head_dim, True))
+        return _eager_keys_and_values(x, head_dim, eps, weight, cos, sin, values_eps)
+
+    ids = torch.randint(0, model.config.vocab_size, (1, 8), generator=torch.Generator().manual_seed(5))
+    with (
+        patch.object(gemma4, "head_rms_norm_rotary", heads),
+        patch.object(gemma4, "key_value_rms_norm_rotary", keys_and_values),
+        patch.object(_ATTENTION, "forward", gemma4._fused_attention_forward),
+        torch.autocast("cpu", dtype=autocast_dtype or torch.bfloat16, enabled=autocast_dtype is not None),
+    ):
+        model(input_ids=ids, labels=ids, use_cache=False).loss.backward()
+    return seen
+
+
+def _dtype(tensor: torch.Tensor | None) -> torch.dtype | None:
+    return None if tensor is None else tensor.dtype
+
+
+def _planned_launches(model: nn.Module) -> set[HeadNormLaunch]:
+    return {
+        launch
+        for module in model.modules()
+        if isinstance(module, _ATTENTION)
+        for launch in gemma4._kernel_launches(module)
+    }
+
+
+def _scale_q_norm_off(model: nn.Module) -> None:
+    for module in model.modules():
+        if isinstance(module, _ATTENTION):
+            module.q_norm = gemma4_modeling.Gemma4RMSNorm(module.head_dim, with_scale=False)
+
+
+def _scale_separate_v_norm(model: nn.Module) -> None:
+    for module in model.modules():
+        if isinstance(module, _ATTENTION) and not module.is_kv_shared_layer and module.v_proj is not None:
+            module.v_norm = gemma4_modeling.Gemma4RMSNorm(module.head_dim)
+
+
+def _fp32_norms(model: nn.Module) -> None:
+    for name, module in model.named_modules():
+        if name.endswith(("q_norm", "k_norm")):
+            module.float()
+
+
+# (geometry, stored dtype, module edit): upstream's layouts, a scaled separate v_norm, an unscaled q_norm, and fp32
+# norms beside bf16 projections, as a save keeps them.
+_LAUNCH_CASES = {
+    "keys_as_values_fp32": ("keys_as_values", torch.float32, None),
+    "value_projection_fp32": ("value_projection", torch.float32, None),
+    "kv_shared_bf16": ("kv_shared", torch.bfloat16, None),
+    "scaled_values_fp32": ("value_projection", torch.float32, _scale_separate_v_norm),
+    "unscaled_queries_bf16": ("keys_as_values", torch.bfloat16, _scale_q_norm_off),
+    "fp32_norms_bf16": ("value_projection", torch.bfloat16, _fp32_norms),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_LAUNCH_CASES))
+def test_the_warm_up_plans_exactly_the_launches_a_step_reaches(case):
+    """Every compute dtype the stored one admits: as stored, under autocast (weights and tables left stored), and cast
+    whole as a mixed-precision policy casts it."""
+    geometry, stored, edit = _LAUNCH_CASES[case]
+    torch.manual_seed(7)
+    model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"], overrides=_GEOMETRIES[geometry]).to(stored).train()
+    if edit is not None:
+        edit(model)
+    reached = set()
+    for dtype in gemma4._compute_dtypes(stored):
+        reached |= _recorded_launches(model, autocast_dtype=None if dtype == stored else dtype)
+        reached |= _recorded_launches(copy.deepcopy(model).to(dtype))
+    assert _planned_launches(model) == reached
+
+
+def test_the_launch_check_sees_a_missed_compute_dtype(monkeypatch):
+    model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"], overrides=_GEOMETRIES["keys_as_values"]).train()
+    reached = _recorded_launches(model, autocast_dtype=torch.float16)
+    monkeypatch.setattr(gemma4, "_compute_dtypes", lambda stored: (stored, torch.bfloat16))
+    assert not reached <= _planned_launches(model)
+
+
 @pytest.mark.parametrize("old_name", ["past_key_values", "cache_params"])
 def test_a_legacy_cache_name_reaches_the_replacement_as_cache(monkeypatch, old_name):
     seen = {}
@@ -185,8 +373,8 @@ def test_a_legacy_cache_name_reaches_the_replacement_as_cache(monkeypatch, old_n
     monkeypatch.setattr(gemma4, "_fused_attention_forward", fused)
     apply_gemma4_patches()
     cache = object()
-    hidden = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16)
-    assert _ATTENTION.forward(None, hidden, None, None, {}, **{old_name: cache}) == "fused"
+    attention = _attentions(_GEOMETRIES["keys_as_values"])[0]
+    assert _ATTENTION.forward(attention, _hidden(), None, None, {}, **{old_name: cache}) == "fused"
     assert seen == {"cache": cache, "kwargs": {}}
 
 

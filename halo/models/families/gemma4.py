@@ -1,6 +1,7 @@
 """Gemma 4's text attention with its per-head q/k/v RMSNorms and rotary on the fused kernels: each projection is read once
-and written head-major, where upstream runs some twenty unfused kernels per layer. An input off CUDA or in fp64 runs
-upstream's own forward; ``HALO_GEMMA4_HEAD_NORM_ROTARY=0`` leaves upstream's class as it is."""
+and written head-major, where upstream runs some twenty unfused kernels per layer. An input off CUDA or in fp64, or a
+norm weight its own FSDP2 unit leaves sharded, runs upstream's own forward; ``HALO_GEMMA4_HEAD_NORM_ROTARY=0`` leaves
+upstream's class as it is."""
 
 import functools
 import logging
@@ -11,10 +12,12 @@ from torch import nn
 
 from halo.env import env_flag
 from halo.kernels.head_norm_rotary import (
+    HeadNormLaunch,
     head_rms_norm_rotary,
     key_value_rms_norm_rotary,
     warm_head_norm_rotary_kernels,
 )
+from halo.log import warn_once
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -36,9 +39,41 @@ _UPSTREAM_PARAMETERS = (
 )
 _PATCHED_ATTR = "_halo_head_norm_rotary"
 
+_refusals_logged: set[str] = set()
+
 
 def _weight(norm: nn.Module) -> torch.Tensor | None:
     return norm.weight if norm.with_scale else None
+
+
+def _kernel_calls(attention: nn.Module) -> tuple[tuple[str, bool, bool], ...]:
+    """``(norm, rotates, emits values)`` of each kernel call :func:`_fused_attention_forward` makes for ``attention``."""
+    if attention.is_kv_shared_layer:
+        return (("q_norm", True, False),)
+    if attention.v_proj is None:
+        return ("q_norm", True, False), ("k_norm", True, True)
+    return ("q_norm", True, False), ("k_norm", True, False), ("v_norm", False, False)
+
+
+def _kernel_refusal(attention: nn.Module, device: torch.device) -> str | None:
+    """Why the kernels cannot read ``attention``'s norms as they stand, or ``None``."""
+    if not attention.is_kv_shared_layer and attention.v_proj is None and attention.v_norm.with_scale:
+        return "v_norm carries a scale, which the kernel reading values off the key projection does not apply"
+    for name, _rotates, _emits_values in _kernel_calls(attention):
+        norm = getattr(attention, name)
+        if not norm.with_scale:
+            continue
+        weight = norm.weight
+        # By exact type, as a DTensor is a subclass and this layer imports no torch.distributed: a norm that is its own
+        # FSDP2 unit holds a DTensor shard until its forward's all-gather, which the kernels bypass.
+        if type(weight) is not nn.Parameter:
+            return f"{name}.weight is a {type(weight).__name__}, not a plain Parameter, outside the norm's own forward"
+        if weight.shape != (attention.head_dim,) or weight.device != device:
+            return (
+                f"{name}.weight has shape {tuple(weight.shape)} on {weight.device}, not the head width "
+                f"[{attention.head_dim}] on the projection's device {device}"
+            )
+    return None
 
 
 def _fused_attention_forward(
@@ -88,29 +123,43 @@ def _fused_attention_forward(
 
 
 def _compute_dtypes(stored: torch.dtype) -> tuple[torch.dtype, ...]:
-    """fp32 storage computes in bf16 under autocast or an FSDP2 mixed-precision policy, so both get compiled."""
-    return (stored, torch.bfloat16) if stored == torch.float32 else (stored,)
+    """fp32 storage computes in bf16 or fp16 under autocast or an FSDP2 mixed-precision policy."""
+    return (stored, torch.bfloat16, torch.float16) if stored == torch.float32 else (stored,)
 
 
-def _attention_layouts(model: nn.Module) -> set[tuple[torch.device, torch.dtype, torch.dtype, int]]:
-    """``(device, activation dtype, norm weight dtype, head_dim)`` each attention of ``model`` may run its kernels at."""
-    layouts = set()
-    for module in model.modules():
-        if isinstance(module, gemma4_modeling.Gemma4TextAttention):
-            device = module.q_proj.weight.device
-            for dtype in _compute_dtypes(module.q_proj.weight.dtype):
-                for norm_dtype in _compute_dtypes(module.q_norm.weight.dtype):
-                    layouts.add((device, dtype, norm_dtype, module.head_dim))
-    return layouts
+def _kernel_launches(attention: nn.Module) -> set[HeadNormLaunch]:
+    """Each form of the kernels :func:`_fused_attention_forward` runs for ``attention``, at every compute dtype of its
+    projections. A mixed-precision policy casts the norm weights and the rotary tables with them; autocast leaves both
+    stored, the tables in the embedding's dtype, which a load stores like the projections."""
+    stored = attention.q_proj.weight.dtype
+    launches = set()
+    for name, rotates, emits_values in _kernel_calls(attention):
+        norm = getattr(attention, name)
+        stored_weight = norm.weight.dtype if norm.with_scale else None
+        for dtype in _compute_dtypes(stored):
+            for weight_dtype, table_dtype in ((dtype, dtype), (stored_weight, stored)):
+                launches.add(
+                    HeadNormLaunch(
+                        dtype,
+                        weight_dtype if norm.with_scale else None,
+                        table_dtype if rotates else None,
+                        attention.head_dim,
+                        emits_values,
+                    )
+                )
+    return launches
 
 
 def warm_gemma4_attention_kernels(model: nn.Module) -> None:
     """Compile the fused head-norm kernels each CUDA attention of ``model`` runs, forward and backward, with and without
     the norm weight's gradient, so neither a step nor a later freeze compiles one. Rank-local, no collective."""
-    for device, dtype, norm_dtype, head_dim in sorted(_attention_layouts(model), key=str):
-        if device.type == "cuda" and dtype != torch.float64:
-            for weight_grad in (True, False):
-                warm_head_norm_rotary_kernels(device, dtype, norm_dtype, head_dim, weight_grad=weight_grad)
+    launches = set()
+    for module in model.modules():
+        if isinstance(module, gemma4_modeling.Gemma4TextAttention) and module.q_proj.weight.device.type == "cuda":
+            device = module.q_proj.weight.device
+            launches |= {(device, launch) for launch in _kernel_launches(module) if launch.dtype != torch.float64}
+    for device, launch in sorted(launches, key=str):
+        warm_head_norm_rotary_kernels(device, launch)
 
 
 def apply_gemma4_patches() -> None:
@@ -126,8 +175,15 @@ def apply_gemma4_patches() -> None:
     @functools.wraps(stock)
     @takes_legacy_cache_names
     def forward(self, hidden_states, *args, **kwargs):
-        on_kernels = hidden_states.is_cuda and hidden_states.dtype != torch.float64
-        return (_fused_attention_forward if on_kernels else stock)(self, hidden_states, *args, **kwargs)
+        if not hidden_states.is_cuda or hidden_states.dtype == torch.float64:
+            return stock(self, hidden_states, *args, **kwargs)
+        refusal = _kernel_refusal(self, hidden_states.device)
+        if refusal is not None:
+            warn_once(
+                logger, _refusals_logged, refusal, "Gemma4TextAttention runs upstream's forward where %s", refusal
+            )
+            return stock(self, hidden_states, *args, **kwargs)
+        return _fused_attention_forward(self, hidden_states, *args, **kwargs)
 
     setattr(forward, _PATCHED_ATTR, True)
     patch_layer_forward(attention, forward)

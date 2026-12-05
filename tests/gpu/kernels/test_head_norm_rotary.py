@@ -14,6 +14,7 @@ from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 
 from halo.kernels import head_norm_rotary as hnr
 from halo.kernels.head_norm_rotary import (
+    HeadNormLaunch,
     head_rms_norm_rotary,
     key_value_rms_norm_rotary,
     warm_head_norm_rotary_kernels,
@@ -203,11 +204,11 @@ def test_the_warm_up_compiles_every_binary_a_step_runs():
     kernels = (hnr._forward_kernel, hnr._backward_kernel)
     for kernel in kernels:
         kernel.device_caches.clear()
-    for head_dim in (256, 512):
-        for weight_grad in (True, False):
-            warm_head_norm_rotary_kernels(
-                torch.device("cuda"), torch.bfloat16, torch.bfloat16, head_dim, weight_grad=weight_grad
-            )
+    for _name, _layer_type, _heads, head_dim, weighted, emit_values in GEOMETRIES:
+        dtype = torch.bfloat16 if weighted else None
+        warm_head_norm_rotary_kernels(
+            torch.device("cuda"), HeadNormLaunch(torch.bfloat16, dtype, dtype, head_dim, emit_values)
+        )
     warm = [_compiled_binaries(kernel) for kernel in kernels]
     for geometry in GEOMETRIES:
         for batch, seq in TOKEN_SHAPES:
@@ -220,6 +221,24 @@ def test_the_warm_up_compiles_every_binary_a_step_runs():
                 strided = [c.to(torch.bfloat16).transpose(1, 2).contiguous().transpose(1, 2) for c in cotangents]
                 torch.autograd.grad(outs, x, strided[: len(outs)])
     assert [_compiled_binaries(kernel) for kernel in kernels] == warm, "a shape compiled a new binary"
+
+
+def test_the_output_takes_upstreams_dtype():
+    """Upstream's rotary multiplies heads in the projection's dtype by the tables, so its keys take their promotion
+    (fp32 under autocast over fp32 parameters) and its values the projection's dtype."""
+    geometry = GEOMETRIES[4]
+    for dtype, table_dtype in (
+        (torch.bfloat16, torch.float32),
+        (torch.float16, torch.bfloat16),
+        (torch.float32, torch.bfloat16),
+    ):
+        x, weight, cos, sin, head_dim, _, _ = _inputs(geometry, 1, 33, dtype)
+        cos, sin = cos.to(table_dtype), sin.to(table_dtype)
+        keys, values = key_value_rms_norm_rotary(x, head_dim, EPS, weight, cos, sin, EPS)
+        heads = F.rms_norm(x.view(*x.shape[:-1], -1, head_dim), (head_dim,), weight, EPS)
+        upstream = gemma4_modeling.apply_rotary_pos_emb(heads, cos, sin, unsqueeze_dim=2).transpose(1, 2)
+        assert (keys.dtype, values.dtype) == (upstream.dtype, dtype), (dtype, table_dtype, keys.dtype, values.dtype)
+        assert fro_rel_err(keys, upstream) <= 1e-2, (dtype, table_dtype, fro_rel_err(keys, upstream))
 
 
 def _tiny_model(dtype: torch.dtype, seed: int = 0) -> Gemma4ForCausalLM:
@@ -306,6 +325,22 @@ def test_the_model_warm_up_covers_its_attention():
     assert [_compiled_binaries(kernel) for kernel in (hnr._forward_kernel, hnr._backward_kernel)] == warm
 
 
+def test_the_model_warm_up_covers_fp32_parameters_under_autocast():
+    """fp32 parameters reach the kernels in bf16 and fp16, the weights and tables kept fp32 under autocast and cast
+    with the projections under a mixed-precision policy, here a cast copy of the model."""
+    model = _tiny_model(torch.float32)
+    for kernel in (hnr._forward_kernel, hnr._backward_kernel):
+        kernel.device_caches.clear()
+    warm_gemma4_attention_kernels(model)
+    warm = [_compiled_binaries(kernel) for kernel in (hnr._forward_kernel, hnr._backward_kernel)]
+    _loss_and_grads(model, upstream=False)
+    for dtype in (torch.bfloat16, torch.float16):
+        with torch.autocast("cuda", dtype=dtype):
+            _loss_and_grads(model, upstream=False)
+        _loss_and_grads(copy.deepcopy(model).to(dtype), upstream=False)
+    assert [_compiled_binaries(kernel) for kernel in (hnr._forward_kernel, hnr._backward_kernel)] == warm
+
+
 @gpu_test_main(exact_world_size=1, prefix="head_norm_rotary", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -329,7 +364,13 @@ def run(ctx) -> dict:
     record_check(
         checks, "frozen_norms_and_recompute_match_a_plain_run", test_frozen_norms_and_recompute_match_a_plain_run
     )
+    record_check(checks, "the_output_takes_upstreams_dtype", test_the_output_takes_upstreams_dtype)
     record_check(checks, "the_model_warm_up_covers_its_attention", test_the_model_warm_up_covers_its_attention)
+    record_check(
+        checks,
+        "the_model_warm_up_covers_fp32_parameters_under_autocast",
+        test_the_model_warm_up_covers_fp32_parameters_under_autocast,
+    )
     return {"checks": checks, "metrics": {}}
 
 

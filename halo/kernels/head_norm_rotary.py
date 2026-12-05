@@ -5,6 +5,8 @@ strides are runtime arguments: one compile per head width, dtype and flag set se
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 import triton
 import triton.language as tl
@@ -33,6 +35,17 @@ _FORWARD_SIZES = (
     "values_seq_stride",
 )
 _BACKWARD_SIZES = (*_FORWARD_SIZES, "seq_per_program")
+
+
+class HeadNormLaunch(NamedTuple):
+    """One compiled form of the kernels: the projection's dtype, the norm weight's (``None``: a weightless norm), the
+    rotary tables' (``None``: no rotary), the head width and whether the values come out of the same read."""
+
+    dtype: torch.dtype
+    weight_dtype: torch.dtype | None
+    table_dtype: torch.dtype | None
+    head_dim: int
+    emit_values: bool
 
 
 @triton.jit
@@ -198,9 +211,11 @@ class _HeadNormRotary(torch.autograd.Function):
             sin = _last_dim_contiguous(sin.expand(batch, seq, head_dim))
             if cos.stride() != sin.stride():
                 cos, sin = cos.contiguous(), sin.contiguous()
-        out = torch.empty(batch, heads, seq, head_dim, device=x.device, dtype=x.dtype)
+        # Upstream's rotary multiplies the normed heads, in x's dtype, by the tables, so its output takes their promotion.
+        out_dtype = torch.promote_types(x.dtype, cos.dtype) if rotate else x.dtype
+        out = torch.empty(batch, heads, seq, head_dim, device=x.device, dtype=out_dtype)
         emit_values = values_eps is not None
-        values = torch.empty_like(out) if emit_values else out
+        values = torch.empty(out.shape, device=x.device, dtype=x.dtype) if emit_values else out
         rotary = (cos, sin) if rotate else (x, x)
         _forward_kernel[(triton.cdiv(seq, block_t), triton.cdiv(heads, _HEAD_GROUP), batch)](
             x, x if weight is None else weight, *rotary, out, values,
@@ -255,8 +270,8 @@ def head_rms_norm_rotary(
 ) -> torch.Tensor:
     """``rotate(rms_norm(x.view(B, S, H, head_dim)) * weight).transpose(1, 2)`` for a ``[B, S, H * head_dim]``
     projection, as a contiguous ``[B, H, S, head_dim]``. The norm and weight multiply run in fp32 (Gemma's casting) and
-    the rotary ``x * cos + rotate_half(x) * sin`` takes ``[B or 1, S, head_dim]`` tables; one rounding to ``x``'s dtype.
-    No weight means a weightless norm, no tables no rotary."""
+    the rotary ``x * cos + rotate_half(x) * sin`` takes ``[B or 1, S, head_dim]`` tables; one rounding, to ``x``'s dtype
+    promoted with the tables' as upstream's rotary promotes. No weight means a weightless norm, no tables no rotary."""
     return _HeadNormRotary.apply(x, weight, cos, sin, head_dim, eps, None)
 
 
@@ -264,27 +279,31 @@ def key_value_rms_norm_rotary(
     x: torch.Tensor,
     head_dim: int,
     eps: float,
-    weight: torch.Tensor,
+    weight: torch.Tensor | None,
     cos: torch.Tensor,
     sin: torch.Tensor,
     values_eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Keys and values read off one projection, as attention that reuses its key projection for values computes them:
-    the keys as :func:`head_rms_norm_rotary`, the values a weightless norm at ``values_eps`` with no rotary."""
+    the keys as :func:`head_rms_norm_rotary`, the values a weightless norm at ``values_eps`` with no rotary, in ``x``'s
+    dtype."""
     return _HeadNormRotary.apply(x, weight, cos, sin, head_dim, eps, values_eps)
 
 
-def warm_head_norm_rotary_kernels(
-    device: torch.device, dtype: torch.dtype, weight_dtype: torch.dtype, head_dim: int, *, weight_grad: bool
-) -> None:
-    """Compile the forward and backward of every flag set attention runs at one head width: rotated weighted heads,
-    weightless unrotated values, and keys emitting values. Rank-local."""
-    x = torch.zeros(1, 2, head_dim, device=device, dtype=dtype, requires_grad=True)
-    weight = torch.zeros(head_dim, device=device, dtype=weight_dtype, requires_grad=weight_grad)
-    cos = torch.zeros(1, 2, head_dim, device=device, dtype=dtype)
-    outputs = (
-        head_rms_norm_rotary(x, head_dim, 1e-6, weight, cos, cos),
-        head_rms_norm_rotary(x, head_dim, 1e-6),
-        *key_value_rms_norm_rotary(x, head_dim, 1e-6, weight, cos, cos, 1e-6),
+def warm_head_norm_rotary_kernels(device: torch.device, launch: HeadNormLaunch) -> None:
+    """Compile the forward and backward of ``launch``, a weighted one with and without its weight's gradient.
+    Rank-local."""
+    head_dim = launch.head_dim
+    table = (
+        None if launch.table_dtype is None else torch.zeros(1, 2, head_dim, device=device, dtype=launch.table_dtype)
     )
-    torch.autograd.grad(outputs, (x, weight) if weight_grad else (x,), [torch.ones_like(o) for o in outputs])
+    values_eps = 1e-6 if launch.emit_values else None
+    for weight_grad in (True, False) if launch.weight_dtype is not None else (False,):
+        x = torch.zeros(1, 2, head_dim, device=device, dtype=launch.dtype, requires_grad=True)
+        weight = None
+        if launch.weight_dtype is not None:
+            weight = torch.zeros(head_dim, device=device, dtype=launch.weight_dtype, requires_grad=weight_grad)
+        outputs = _HeadNormRotary.apply(x, weight, table, table, head_dim, 1e-6, values_eps)
+        outputs = outputs if launch.emit_values else (outputs,)
+        inputs = (x, weight) if weight_grad else (x,)
+        torch.autograd.grad(outputs, inputs, [torch.ones_like(o) for o in outputs])
