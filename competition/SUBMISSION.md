@@ -9,7 +9,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: google/gemma-4-26B-A4B-it
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): gemma4-26b-a4b-sft-ep2
-- Best-use tracks: none
+- Best-use tracks: modal, nebius, firecrawl
 - Team lead: @medyas
 - Branch of the public fork that holds the final code: opt-gemma-floor
 
