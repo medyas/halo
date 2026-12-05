@@ -49,7 +49,8 @@ def causal_softmax_forward(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``softmax(scores * scale)`` of a tile of queries starting at ``first_query`` over the keys from the first, each
     query reading the keys up to itself: ``probs`` ``[H, Q, K]`` in ``dtype``, zero past each query, and the fp32
-    log-sum-exp ``[H, Q]``. ``scores`` is ``[H, Q, K]``, at most fp32, with ``K`` reaching the tile's last query."""
+    log-sum-exp ``[H, Q]``. ``scores`` is ``[H, Q, K]``, at most fp32, with ``K`` reaching the tile's last query, and
+    ``scale`` is positive: a masked key's score is loaded as -inf before the scale multiplies it."""
     heads, queries, keys = scores.shape
     if scores.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError(f"causal_softmax_forward takes 16-bit or fp32 scores, not {scores.dtype}")

@@ -144,7 +144,10 @@ class _CausalMatmulAttention(torch.autograd.Function):
         )
 
 
-def _refusal(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> str | None:
+def _refusal(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float) -> str | None:
+    # The softmax forward loads a masked score as -inf before scaling it, so a scale of zero or below gives NaN.
+    if not scale > 0:
+        return f"a positive scale, got {scale}"
     if not (query.dtype == key.dtype == value.dtype and query.dtype in _DTYPES and query.is_cuda):
         return (
             f"CUDA inputs of one dtype among {_DTYPES}, got {query.dtype}/{key.dtype}/{value.dtype} on {query.device}"
@@ -163,9 +166,9 @@ def _refusal(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> str
     return None
 
 
-def supports_causal_matmul(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> bool:
-    """Whether :func:`causal_matmul_attention` takes these inputs, as autocast leaves them."""
-    return _refusal(query, key, value) is None
+def supports_causal_matmul(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float) -> bool:
+    """Whether :func:`causal_matmul_attention` takes these inputs, as autocast leaves them, and ``scale``."""
+    return _refusal(query, key, value, scale) is None
 
 
 def causal_matmul_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float) -> torch.Tensor:
@@ -173,7 +176,7 @@ def causal_matmul_attention(query: torch.Tensor, key: torch.Tensor, value: torch
     Under autocast the inputs take its dtype, as SDPA's do. Returns ``[B, S, H, D]``; raises on any input
     :func:`supports_causal_matmul` refuses."""
     query, key, value = to_autocast_dtype(query, key, value)
-    refusal = _refusal(query, key, value)
+    refusal = _refusal(query, key, value, scale)
     if refusal is not None:
         raise ValueError(f"causal_matmul_attention takes {refusal}")
     with torch.autocast(query.device.type, enabled=False):

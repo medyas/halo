@@ -547,7 +547,7 @@ def flex_sliding_attention(
     causal = module.is_causal if is_causal is None else is_causal
     if mem_efficient_only and _attends_causally(query, key, attention_mask, causal):
         cast = to_autocast_dtype(query, key, value)
-        if supports_causal_matmul(*cast):
+        if supports_causal_matmul(*cast, scale):
             return causal_matmul_attention(*cast, scale), None
     if eligible and _is_short_sliding_call(query, key, attention_mask, sliding_window, causal):
         out = _short_sliding_attention(module, query, key, value, scaling, scale)
