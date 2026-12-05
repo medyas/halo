@@ -1,10 +1,14 @@
 """Liger-backed cross-entropy scoped to ``transformers.loss.loss_utils``, the fused-loss forward every
-toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden states itself runs."""
+toolkit causal-LM spec installs, the fused head loss a caller scoring hidden states itself runs, and the softcapped
+head a model whose own head softcaps its logits under that cross-entropy runs instead."""
 
 from __future__ import annotations
 
 import functools
+import inspect
+import logging
 from collections.abc import Callable
+from types import MethodType
 
 import torch
 import torch.nn as nn
@@ -16,10 +20,16 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from transformers.loss import loss_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.softcapped_cross_entropy import is_softcapped_cross_entropy_input, softcapped_cross_entropy
+from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
-from halo.models.introspection.config_access import get_config_field
+from halo.models.introspection.config_access import get_config_field, text_config
+from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
+
+logger = logging.getLogger(__name__)
+
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
@@ -316,3 +326,167 @@ def head_token_ce_sum(model: nn.Module, *, fused: bool) -> Callable[..., torch.T
         return chunked_token_sum(functools.partial(chunk_ce, frozen_head), hidden, targets, chunk_rows)
 
     return score
+
+
+def _softcapped_head_case_mismatch(raw: torch.Tensor, targets: torch.Tensor, softcap: float, num_items) -> str | None:
+    """Which of the loss, the raw logits' gradient and the accuracy the kernel computes off the stock head over
+    ``raw`` ``[R, V]``: upstream's three softcap ops in bf16, then ``ForCausalLMLoss`` through the scoped CE patch."""
+    vocab = raw.shape[-1]
+    stock_raw = raw.clone().requires_grad_()
+    logits = stock_raw.clone()
+    logits = logits / softcap
+    logits = torch.tanh(logits)
+    logits = logits * softcap
+    stock_loss = loss_utils.ForCausalLMLoss(
+        logits[None], None, vocab, num_items_in_batch=num_items, shift_labels=targets[None]
+    )
+    stock_loss.backward()
+    supervised = targets != LABEL_IGNORE_INDEX
+    stock_accuracy = ((logits.argmax(-1) == targets) & supervised).sum() / max(int(supervised.sum()), 1)
+
+    fused_raw = raw.clone().requires_grad_()
+    fused_loss, fused_accuracy, _ = softcapped_cross_entropy(fused_raw.clone(), targets, softcap, num_items)
+    fused_loss.backward()
+    for name, fused, stock in (
+        ("loss", fused_loss, stock_loss),
+        ("raw logits' gradient", fused_raw.grad, stock_raw.grad),
+        ("token accuracy", fused_accuracy, stock_accuracy),
+    ):
+        if not torch.equal(fused, stock):
+            return name
+    return None
+
+
+def _softcapped_head_mismatch(device: torch.device, vocab_size: int, softcap: float) -> str | None:
+    """``None`` when :func:`softcapped_cross_entropy` matches the stock head bit for bit on ``device``, else what
+    differs first. Rows carry every finite bf16 value and saturated and linear spans; each reduction runs at each
+    supervised count Triton specializes (one, a multiple of 16, any other), the sum under a loss gradient off 1.0, so
+    the probe also compiles every binary a step launches."""
+    generator = torch.Generator().manual_seed(0)
+    rows = 20
+    every_value = torch.arange(-(2**15), 2**15, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    every_value = every_value[~every_value.isnan()]
+    tiled = every_value[torch.randperm(every_value.numel(), generator=generator)].repeat(
+        -(-vocab_size // every_value.numel())
+    )
+    scales = torch.logspace(-1.0, 2.0, rows - 1)[:, None]
+    raw = torch.cat(
+        (tiled[None, :vocab_size], (torch.randn(rows - 1, vocab_size, generator=generator) * scales).bfloat16())
+    )
+    for supervised in (rows - 1, 16, 1):
+        targets = torch.randint(0, vocab_size, (rows,), generator=generator)
+        targets[1] = raw[1].float().argmax()
+        targets[supervised:] = LABEL_IGNORE_INDEX
+        for num_items in (None, torch.tensor(supervised + 5)):
+            mismatch = _softcapped_head_case_mismatch(
+                raw.to(device), targets.to(device), softcap, None if num_items is None else num_items.to(device)
+            )
+            if mismatch is not None:
+                reduction = "a mean" if num_items is None else "a sum"
+                return f"the {mismatch}, under {reduction} over {supervised} supervised target(s)"
+    return None
+
+
+def _softcapped_head_forward(wrapped: Callable, backbone: nn.Module, softcap: float) -> Callable:
+    """A forward running ``wrapped`` over no logits position and scoring the backbone's last hidden state through the
+    model's ``lm_head`` and :func:`softcapped_cross_entropy`, when ``skip_logits`` says so (unset: a training forward
+    with labels) and ``logits_to_keep`` keeps every position. Logits the kernel does not take go through the stock
+    softcap and loss; any other forward is ``wrapped``'s."""
+
+    def softcapped_head_forward(self, *args, labels=None, skip_logits=None, logits_to_keep=0, **kwargs):
+        shift_labels = kwargs.pop("shift_labels", None)
+        has_labels = labels is not None or shift_labels is not None
+        if skip_logits and not has_labels:
+            raise ValueError("skip_logits is True, but labels and shift_labels are None")
+        fused = (self.training and has_labels) if skip_logits is None else skip_logits
+        if not fused or not isinstance(logits_to_keep, int) or logits_to_keep != 0:
+            if shift_labels is not None:
+                kwargs["shift_labels"] = shift_labels
+            return wrapped(self, *args, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
+
+        num_items_in_batch = kwargs.pop("num_items_in_batch", None)
+        # An empty position index: the model's own head projects nothing, and a tensor, unlike an int, never narrows
+        # the decoder (Gemma 4 slices its KV-shared layers to an int `logits_to_keep`).
+        no_positions = torch.empty(0, dtype=torch.long, device=(labels if labels is not None else shift_labels).device)
+        with capturing_forward_outputs(backbone, lambda output: output.last_hidden_state) as captured:
+            outputs = wrapped(self, *args, labels=None, logits_to_keep=no_positions, **kwargs)
+        if len(captured) != 1:
+            raise RuntimeError(
+                f"The softcapped head expects {type(self).__name__}'s backbone to run once per forward; it ran "
+                f"{len(captured)} times."
+            )
+        if getattr(outputs, "aux_loss", None) is not None:
+            raise ValueError(
+                f"{type(self).__name__} returned a router aux loss, which the softcapped head does not add. Set "
+                f"HALO_SOFTCAPPED_HEAD=0 to keep the model's own head and loss."
+            )
+        raw = self.lm_head(captured[0])
+        vocab = raw.shape[-1]
+        shifted = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:] if shift_labels is None else shift_labels
+        targets = shifted.contiguous().view(-1).to(raw.device)
+        if is_softcapped_cross_entropy_input(raw.view(-1, vocab)):
+            loss, accuracy, entropy = softcapped_cross_entropy(
+                raw.view(-1, vocab), targets, softcap, num_items_in_batch
+            )
+            outputs["token_accuracy"], outputs["token_entropy"] = accuracy, entropy
+            outputs["logits"] = None
+        else:
+            logits = raw / softcap
+            logits = torch.tanh(logits)
+            logits = logits * softcap
+            loss = self.loss_function(
+                logits, labels, vocab, num_items_in_batch=num_items_in_batch, shift_labels=shift_labels
+            )
+            outputs["logits"] = logits
+        outputs["loss"] = loss
+        return outputs
+
+    softcapped_head_forward.__signature__ = _with_keyword(inspect.signature(wrapped), "skip_logits", None)
+    return softcapped_head_forward
+
+
+def _with_keyword(signature: inspect.Signature, name: str, default) -> inspect.Signature:
+    """``signature`` with a keyword-only ``name`` before its ``**kwargs``, so a probe of the forward's inputs finds it."""
+    parameters = list(signature.parameters.values())
+    split = next((i for i, p in enumerate(parameters) if p.kind is inspect.Parameter.VAR_KEYWORD), len(parameters))
+    added = inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default)
+    return signature.replace(parameters=parameters[:split] + [added] + parameters[split:])
+
+
+def bind_softcapped_head(model: nn.Module) -> bool:
+    """Bind the softcapped head as the forward of ``model``, whose own forward softcaps its ``lm_head`` logits with
+    ``final_logit_softcapping`` (``/ cap``, ``tanh``, ``* cap``) and scores them with ``ForCausalLMLoss`` under the
+    scoped Liger CE patch: a training forward with labels then returns that loss bit for bit, every gradient included,
+    with ``logits=None``, ``token_accuracy`` and ``token_entropy`` (:func:`softcapped_cross_entropy`). Probes the
+    kernel against the stock head on the current GPU first, which compiles every binary a step launches; returns
+    whether it bound, warning on a mismatch."""
+    model = base_transformers_model(model)
+    wrapped = type(model).forward
+    missing = [name for name in ("labels", "logits_to_keep") if name not in inspect.signature(wrapped).parameters]
+    transform = resolve_head_transform_spec(type(model)).transform(model.config)
+    vocab_size = get_config_field(text_config(model.config), "vocab_size")
+    head = model.get_output_embeddings()
+    if missing or transform.softcap is None or transform != HeadTransform(softcap=transform.softcap):
+        raise ValueError(
+            f"The softcapped head reproduces a forward that takes labels and logits_to_keep and only softcaps its "
+            f"logits; {type(model).__name__} (forward without {missing}, head transform {transform}) does not."
+        )
+    if getattr(head, "out_features", None) != vocab_size:
+        raise ValueError(
+            f"The softcapped head scores the {vocab_size}-token vocabulary {type(model).__name__}'s loss views its "
+            f"logits as, but its output embedding has {getattr(head, 'out_features', None)} columns."
+        )
+    if not torch.cuda.is_available():
+        return False
+    device = torch.device("cuda", torch.cuda.current_device())
+    mismatch = _softcapped_head_mismatch(device, vocab_size, float(transform.softcap))
+    if mismatch is not None:
+        logger.warning(
+            f"The softcapped head differs from {type(model).__name__}'s own head on {torch.cuda.get_device_name(device)} "
+            f"in {mismatch}, so the model keeps its own head and loss."
+        )
+        return False
+    model.forward = MethodType(
+        _softcapped_head_forward(wrapped, hidden_state_backbone(model), float(transform.softcap)), model
+    )
+    return True
