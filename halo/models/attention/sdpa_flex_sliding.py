@@ -571,7 +571,7 @@ def flex_sliding_attention(
 ) -> tuple[torch.Tensor, None]:
     """Mem-efficient-only global calls within the budget on matmul attention, causal ones past it on tiled causal
     matmul attention, masked causal calls on FlexAttention, wide-head ones past the budget on mem-efficient attention
-    per document, the rest on ``sdpa``. Opted in, unmasked short sliding calls take FA3 or FlexAttention."""
+    per document, the rest on ``sdpa``. Unless switched off, unmasked short sliding calls take FA3 or FlexAttention."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -668,9 +668,9 @@ def uses_tiled_global_attention() -> bool:
 
 
 def uses_short_sliding_attention() -> bool:
-    """Opt-in: sliding rows no longer than their window lose their dense mask and run FA3 or FlexAttention, off
-    SDPA's arithmetic."""
-    return env_flag("HALO_SHORT_SLIDING_ATTENTION", False)
+    """Default on: sliding rows no longer than their window lose their dense mask and run FA3 or FlexAttention, off
+    SDPA's bf16 arithmetic."""
+    return env_flag("HALO_SHORT_SLIDING_ATTENTION", True)
 
 
 def uses_fused_global_softmax() -> bool:
