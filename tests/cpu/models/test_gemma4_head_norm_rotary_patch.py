@@ -19,6 +19,8 @@ from torch.distributed.tensor import Shard, distribute_tensor
 from transformers import Gemma4TextConfig
 
 from halo.kernels.head_norm_rotary import HeadNormLaunch
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.families import gemma4
 from halo.models.families.gemma4 import _PATCHED_ATTR, UPSTREAM_ATTENTION_FORWARD, apply_gemma4_patches
@@ -27,6 +29,7 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 _ATTENTION = gemma4_modeling.Gemma4TextAttention
 _GENERATED_TOKENS = 4
+_LIGER_SPEC = next(spec for spec in LIGER_FAMILY_SPECS if "gemma4_text" in spec.model_types)
 
 
 @pytest.fixture(autouse=True)
@@ -91,9 +94,18 @@ def _hidden(dtype: torch.dtype = torch.bfloat16, *, is_cuda: bool = True) -> Sim
     return SimpleNamespace(is_cuda=is_cuda, dtype=dtype, device=torch.device("cpu"))
 
 
-def _attentions(overrides: dict) -> list[nn.Module]:
+def _model(overrides: dict, *, liger_norms: bool = True) -> nn.Module:
+    """The tiny Gemma 4, its norms on Halo's Liger norm (torch's fused RMSNorm) as ``use_liger_kernel`` installs it."""
     model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"], overrides=overrides)
-    return [module for module in model.modules() if isinstance(module, _ATTENTION)]
+    if liger_norms:
+        apply_fused_modules_to_model(model, _LIGER_SPEC, {"rms_norm": True})
+    return model
+
+
+def _attentions(overrides: dict, *, liger_norms: bool = True) -> list[nn.Module]:
+    return [
+        module for module in _model(overrides, liger_norms=liger_norms).modules() if isinstance(module, _ATTENTION)
+    ]
 
 
 def test_an_input_on_cuda_takes_the_replacement(monkeypatch):
@@ -139,7 +151,7 @@ def test_a_sharded_norm_weight_runs_upstream_logged_once(monkeypatch, caplog, na
 def test_fsdp2_unsharded_weights_take_the_kernels(norm_unit, norm_unsharded, refused):
     """Real ``fully_shard`` under a bf16 policy: a layer unit's unsharded norms are plain Parameters the kernels read; a
     norm that is its own unit stays a DTensor until its own unshard, which a layer pre-hook gives a mixed-dtype split."""
-    model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"], overrides=_GEOMETRIES["value_projection"])
+    model = _model(_GEOMETRIES["value_projection"])
     policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
     with fake_process_group_mesh(0, 2) as mesh:
         for layer in model.model.layers:
@@ -156,6 +168,29 @@ def test_fsdp2_unsharded_weights_take_the_kernels(norm_unit, norm_unsharded, ref
         assert all(verdict is not None and verdict.startswith("q_norm.weight is a DTensor") for verdict in verdicts)
     else:
         assert verdicts == [None] * len(verdicts)
+
+
+@pytest.mark.parametrize("geometry", ["keys_as_values", "kv_shared", "value_projection"])
+def test_a_norm_off_torchs_fused_rms_norm_runs_upstream_logged_once(monkeypatch, caplog, geometry):
+    """Upstream's own ``Gemma4RMSNorm`` (``use_liger_kernel`` off) rounds and sums otherwise than the kernels."""
+    forward = _stand_in_dispatch(monkeypatch)
+    attentions = _attentions(_GEOMETRIES[geometry], liger_norms=False)
+    with caplog.at_level(logging.WARNING, logger=gemma4.__name__):
+        assert [forward(attention, _hidden()) for attention in attentions] == ["upstream"] * len(attentions)
+    warnings = [record.getMessage() for record in caplog.records if record.name == gemma4.__name__]
+    assert warnings == [
+        "Gemma4TextAttention runs upstream's forward where q_norm runs Gemma4RMSNorm's own arithmetic, not torch's "
+        "fused RMSNorm in Gemma's casting (use_liger_kernel), which the kernels reproduce bit for bit"
+    ]
+
+
+def test_an_eager_values_norm_beside_keys_as_values_runs_upstream(monkeypatch):
+    """The keys-as-values kernel also stands in for ``v_norm``, which the layer never names in a call of its own."""
+    forward = _stand_in_dispatch(monkeypatch)
+    attentions = _attentions(_GEOMETRIES["keys_as_values"])
+    attention = next(a for a in attentions if a.v_proj is None and not a.is_kv_shared_layer)
+    attention.v_norm = gemma4_modeling.Gemma4RMSNorm(attention.head_dim, with_scale=False)
+    assert forward(attention, _hidden()) == "upstream"
 
 
 def test_a_norm_weight_of_another_shape_runs_upstream(monkeypatch):

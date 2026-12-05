@@ -1,14 +1,15 @@
 #!/usr/bin/env python
-"""The fused head-norm rotary kernels against an fp64 reference, at Gemma 4 26B-A4B's head geometries and its own rotary
-tables (the proportional partial rotary of the global layers included): every output and gradient within what upstream's
-bf16 ops lose, one binary per flag set whatever the batch or length, and a tiny Gemma 4 with the patch installed against
-upstream's forward, frozen norms and recompute included."""
+"""The fused head-norm rotary kernels against upstream's ops over Halo's Liger norm (torch's fused ``F.rms_norm``), bit
+for bit: every output, input gradient and weight gradient at Gemma 4 26B-A4B's head geometries and its own rotary
+tables, in each dtype pair a run reaches and at every row count torch's weight-gradient kernel switches on; one binary
+per flag set whatever the batch or length; and a tiny Gemma 4 through the installed patch, frozen norms and recompute
+included, against upstream's forward."""
 
+import contextlib
 import copy
 from unittest.mock import patch
 
 import torch
-import torch.nn.functional as F
 import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 
@@ -19,11 +20,12 @@ from halo.kernels.head_norm_rotary import (
     key_value_rms_norm_rotary,
     warm_head_norm_rotary_kernels,
 )
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
 from halo.models.families import gemma4
 from halo.models.families.gemma4 import apply_gemma4_patches, warm_gemma4_attention_kernels
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import TINY_GEMMA4_WIDE_HEAD_CONFIG
-from tests.common.numerics import fro_rel_err
 
 EPS = 1e-6
 # Gemma 4 26B-A4B: hidden 2816, sliding layers 16 query / 8 key-value heads of 256, global layers 16 / 2 heads of 512
@@ -43,126 +45,190 @@ RELEASE_TEXT_CONFIG = {
         "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
     },
 }
-# (name, layer type, heads, head_dim, weighted and rotated, keys emit values)
+# (name, layer type, heads, head_dim, weighted, rotated, keys emit values); the unrotated weighted norm isolates the
+# norm's own arithmetic from the rotary's.
 GEOMETRIES = (
-    ("sliding_query", "sliding_attention", 16, 256, True, False),
-    ("sliding_key", "sliding_attention", 8, 256, True, False),
-    ("sliding_value", "sliding_attention", 8, 256, False, False),
-    ("global_query", "full_attention", 16, 512, True, False),
-    ("global_key_value", "full_attention", 2, 512, True, True),
+    ("sliding_query", "sliding_attention", 16, 256, True, True, False),
+    ("sliding_key", "sliding_attention", 8, 256, True, True, False),
+    ("sliding_value", "sliding_attention", 8, 256, False, False, False),
+    ("global_query", "full_attention", 16, 512, True, True, False),
+    ("global_key_value", "full_attention", 2, 512, True, True, True),
+    ("weighted_norm_alone", "sliding_attention", 4, 128, True, False, False),
 )
-# Batch and length, on and off the edges of every program's tile.
-TOKEN_SHAPES = ((1, 1), (1, 33), (3, 77), (2, 1000), (1, 4096))
-# A kernel result's error against fp64 may reach this many times upstream's: the weightless norm rounds once on both
-# sides, so the two sit within rounding noise of each other.
-UPSTREAM_ERROR_RATIO_MAX = 1.02
-FP32_TOL = 1e-5
-# What a wrong kernel must miss by, against the same reference.
-WRONG_ERROR_MIN = 1e-2
-# A whole bf16 model: the kernels' summed gradient error over upstream's, and the loss's relative error.
-MODEL_ERROR_RATIO_MAX = 1.1
-MODEL_LOSS_TOL = 2e-3
-FP32_MODEL_TOL = 1e-4
+# Batch and length, on and off the edges of every program's tile; the query rows of the last two cross torch's
+# weight-gradient switch at 65,536 rows.
+TOKEN_SHAPES = ((1, 1), (1, 33), (3, 77), (2, 1000), (1, 4096), (1, 8192))
+# (projection, norm weight, rotary tables): bf16 throughout as a bf16 load runs, fp32 weights and tables beside bf16
+# activations as autocast over fp32 parameters runs, fp16, and fp32.
+DTYPES = (
+    (torch.bfloat16, torch.bfloat16, torch.bfloat16),
+    (torch.bfloat16, torch.float32, torch.float32),
+    (torch.float16, torch.float16, torch.float16),
+    (torch.float32, torch.float32, torch.float32),
+)
+# Activations as a random normal, and with per-channel scales spread over about two decades as real projections carry.
+DISTRIBUTIONS = ("normal", "channel_scaled")
+_LIGER_SPEC = next(spec for spec in LIGER_FAMILY_SPECS if "gemma4_text" in spec.model_types)
 
 
 def _generator(seed: int) -> torch.Generator:
     return torch.Generator(device="cuda").manual_seed(seed)
 
 
-def _rotary_tables(layer_type: str, batch: int, seq: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _native(norm: torch.nn.Module) -> torch.nn.Module:
+    """``norm`` (or every norm under it) on Halo's Liger norm, as ``use_liger_kernel`` installs it."""
+    apply_fused_modules_to_model(norm, _LIGER_SPEC, {"rms_norm": True})
+    return norm
+
+
+def _rotary_tables(layer_type: str, batch: int, seq: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
     rotary = gemma4_modeling.Gemma4TextRotaryEmbedding(Gemma4TextConfig(**RELEASE_TEXT_CONFIG)).cuda()
     positions = torch.arange(seq, device="cuda")[None].expand(batch, seq)
-    return rotary(torch.zeros(1, device="cuda", dtype=torch.bfloat16), positions, layer_type)
+    return rotary(torch.zeros(1, device="cuda", dtype=dtype), positions, layer_type)
 
 
-def _upstream_heads(x, head_dim, weight=None, cos=None, sin=None):
-    """Halo's unfused path: torch's fused RMSNorm, upstream's rotary in the activation dtype, then the transpose."""
-    heads = F.rms_norm(x.view(*x.shape[:-1], -1, head_dim), (head_dim,), weight, EPS)
-    if cos is not None:
-        heads = gemma4_modeling.apply_rotary_pos_emb(heads, cos.to(x.dtype), sin.to(x.dtype), unsqueeze_dim=2)
-    return heads.transpose(1, 2)
+class _Case:
+    """One projection, its norms on Halo's Liger norm, its rotary tables and the attention's upstream gradients."""
+
+    def __init__(self, geometry, batch, seq, dtypes=DTYPES[0], distribution="normal", seed=0):
+        self.name, layer_type, heads, self.head_dim, weighted, rotated, self.emit_values = geometry
+        dtype, weight_dtype, table_dtype = dtypes
+        generator = _generator(seed)
+        x = torch.randn(batch, seq, heads * self.head_dim, device="cuda", generator=generator)
+        if distribution == "channel_scaled":
+            x = x * 10 ** (0.5 * torch.randn(heads * self.head_dim, device="cuda", generator=generator))
+        self.x = (3 * x).to(dtype)
+        self.norm = _native(gemma4_modeling.Gemma4RMSNorm(self.head_dim, eps=EPS, with_scale=weighted)).cuda()
+        if weighted:
+            with torch.no_grad():
+                self.norm.weight.copy_(1 + 0.3 * torch.randn(self.head_dim, device="cuda", generator=generator))
+            self.norm.to(weight_dtype)
+        self.values_norm = _native(gemma4_modeling.Gemma4RMSNorm(self.head_dim, eps=EPS, with_scale=False))
+        self.cos, self.sin = _rotary_tables(layer_type, batch, seq, table_dtype) if rotated else (None, None)
+        out_dtype = torch.promote_types(dtype, table_dtype) if rotated else dtype
+        self.cotangents = [
+            (1e-3 * torch.randn(batch, heads, seq, self.head_dim, device="cuda", generator=generator)).to(out_dtype),
+            (1e-3 * torch.randn(batch, heads, seq, self.head_dim, device="cuda", generator=generator)).to(dtype),
+        ]
+
+    @property
+    def weight(self) -> torch.Tensor | None:
+        return self.norm.weight if self.norm.with_scale else None
+
+    def upstream(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        heads = x.view(*x.shape[:-1], -1, self.head_dim)
+        keys = self.norm(heads)
+        if self.cos is not None:
+            keys = gemma4_modeling.apply_rotary_pos_emb(keys, self.cos, self.sin, unsqueeze_dim=2)
+        if self.emit_values:
+            return keys.transpose(1, 2), self.values_norm(heads).transpose(1, 2)
+        return (keys.transpose(1, 2),)
+
+    def fused(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        if self.emit_values:
+            return key_value_rms_norm_rotary(x, self.head_dim, EPS, self.weight, self.cos, self.sin, EPS)
+        return (head_rms_norm_rotary(x, self.head_dim, EPS, self.weight, self.cos, self.sin),)
+
+    def results(self, path: str) -> list[torch.Tensor]:
+        """Outputs, then the gradients of the projection and the norm weight."""
+        x = self.x.detach().clone().requires_grad_(True)
+        leaves = [x] if self.weight is None else [x, self.weight]
+        outs = getattr(self, path)(x)
+        return [*outs, *torch.autograd.grad(outs, leaves, self.cotangents[: len(outs)])]
 
 
-def _upstream(x, head_dim, weight, cos, sin, emit_values):
-    if emit_values:
-        return _upstream_heads(x, head_dim, weight, cos, sin), _upstream_heads(x, head_dim)
-    return (_upstream_heads(x, head_dim, weight, cos, sin),)
+_STAGES = ("keys or heads", "values", "projection gradient", "weight gradient")
 
 
-def _kernel(x, head_dim, weight, cos, sin, emit_values):
-    if emit_values:
-        return key_value_rms_norm_rotary(x, head_dim, EPS, weight, cos, sin, EPS)
-    return (head_rms_norm_rotary(x, head_dim, EPS, weight, cos, sin),)
+def _mismatches(case: _Case) -> list[str]:
+    """Each result that differs from upstream's, with its count of differing elements and largest difference."""
+    got, want = case.results("fused"), case.results("upstream")
+    stages = [
+        s
+        for s in _STAGES
+        if (s != "values" or case.emit_values) and (s != "weight gradient" or case.weight is not None)
+    ]
+    findings = []
+    for stage, a, b in zip(stages, got, want, strict=True):
+        if (a.dtype, a.shape) != (b.dtype, b.shape):
+            findings.append(f"{stage}: {a.dtype} {tuple(a.shape)} against {b.dtype} {tuple(b.shape)}")
+        elif not torch.equal(a, b):
+            differ = a != b
+            findings.append(
+                f"{stage}: {int(differ.sum())} of {a.numel()} differ, largest by "
+                f"{(a.double() - b.double()).abs().max().item():.3e}"
+            )
+    return findings
 
 
-def _results(fn, x, weight, cos, sin, head_dim, emit_values, cotangents, dtype):
-    """Outputs, then the gradients of ``x`` and ``weight``, from leaves cast to ``dtype``."""
-    x = x.detach().to(dtype).requires_grad_(True)
-    leaves = [x]
-    if weight is not None:
-        weight = weight.detach().to(dtype).requires_grad_(True)
-        leaves.append(weight)
-    outs = fn(x, head_dim, weight, cos, sin, emit_values)
-    grads = torch.autograd.grad(outs, leaves, [c.to(dtype) for c in cotangents[: len(outs)]])
-    return [*outs, *grads]
+def _check(cases) -> None:
+    failures = []
+    for label, case in cases:
+        failures += [f"{label}: {finding}" for finding in _mismatches(case)]
+    assert not failures, "\n".join(failures[:40])
 
 
-def _inputs(geometry, batch: int, seq: int, dtype: torch.dtype, seed: int = 0):
-    _name, layer_type, heads, head_dim, weighted, emit_values = geometry
-    generator = _generator(seed)
-    x = (3 * torch.randn(batch, seq, heads * head_dim, device="cuda", generator=generator)).to(dtype)
-    weight = (1 + 0.3 * torch.randn(head_dim, device="cuda", generator=generator)).to(dtype) if weighted else None
-    cos, sin = _rotary_tables(layer_type, batch, seq) if weighted else (None, None)
-    cotangents = [torch.randn(batch, heads, seq, head_dim, device="cuda", generator=generator) for _ in range(2)]
-    return x, weight, cos, sin, head_dim, emit_values, cotangents
+def test_bf16_is_upstreams_bit_for_bit():
+    _check(
+        (f"{geometry[0]} {batch}x{seq} {distribution}", _Case(geometry, batch, seq, distribution=distribution))
+        for geometry in GEOMETRIES
+        for batch, seq in TOKEN_SHAPES
+        for distribution in DISTRIBUTIONS
+    )
 
 
-def _errors(kernel, geometry, batch: int, seq: int, dtype: torch.dtype) -> list[tuple[float, float]]:
-    """``(kernel, upstream)`` relative errors against fp64, for each output and gradient."""
-    inputs = _inputs(geometry, batch, seq, dtype)
-    got = _results(kernel, *inputs, dtype)
-    rounded = _results(_upstream, *inputs, dtype)
-    exact = _results(_upstream, *inputs, torch.float64)
-    for a, b in zip(got, rounded, strict=True):
-        assert (a.dtype, a.shape) == (b.dtype, b.shape), (a.dtype, a.shape, b.dtype, b.shape)
-    return [(fro_rel_err(a, e), fro_rel_err(r, e)) for a, r, e in zip(got, rounded, exact, strict=True)]
+def test_every_dtype_pair_is_upstreams_bit_for_bit():
+    _check(
+        (
+            f"{geometry[0]} {batch}x{seq} {dtypes}",
+            _Case(geometry, batch, seq, dtypes=dtypes, distribution="channel_scaled"),
+        )
+        for dtypes in DTYPES[1:]
+        for geometry in GEOMETRIES
+        for batch, seq in ((1, 33), (2, 1000))
+    )
 
 
-def test_bf16_error_is_no_worse_than_upstreams():
-    for geometry in GEOMETRIES:
-        for batch, seq in TOKEN_SHAPES:
-            for kernel_error, upstream_error in _errors(_kernel, geometry, batch, seq, torch.bfloat16):
-                assert kernel_error <= UPSTREAM_ERROR_RATIO_MAX * upstream_error, (
-                    geometry[0], batch, seq, kernel_error, upstream_error
-                )  # fmt: skip
+def test_the_norm_matches_torchs_fused_rms_norm_and_its_rstd():
+    """The unrotated norm against ``torch._fused_rms_norm`` itself, and the rstd the backward hands torch's
+    weight-gradient kernel against the forward's."""
+    case = _Case(GEOMETRIES[5], 2, 1000, distribution="channel_scaled")
+    rows = case.x.view(-1, case.head_dim)
+    expected, rstd = torch._fused_rms_norm(rows, [case.head_dim], case.weight, EPS)
+    got = head_rms_norm_rotary(case.x, case.head_dim, EPS, case.weight)
+    assert torch.equal(got.transpose(1, 2).reshape(rows.shape), expected)
+    seen = {}
+    real = hnr._torch_weight_grad
 
+    def recorded(normed_grad, x, rstd_buffer, weight, head_dim):
+        seen["rstd"] = rstd_buffer.clone()
+        return real(normed_grad, x, rstd_buffer, weight, head_dim)
 
-def test_fp32_matches_fp64():
-    for geometry in GEOMETRIES:
-        for batch, seq in ((1, 33), (2, 1000)):
-            for kernel_error, _ in _errors(_kernel, geometry, batch, seq, torch.float32):
-                assert kernel_error <= FP32_TOL, (geometry[0], batch, seq, kernel_error)
+    with patch.object(hnr, "_torch_weight_grad", recorded):
+        case.results("fused")
+    assert torch.equal(seen["rstd"].view(-1), rstd.view(-1)), int((seen["rstd"].view(-1) != rstd.view(-1)).sum())
 
 
 def test_outputs_are_head_major_and_take_strided_cotangents():
     """The attention call reads ``[B, H, S, D]``; a cotangent in upstream's transposed layout gives the same
     gradients as a contiguous one."""
-    x, weight, cos, sin, head_dim, _, (cotangent, _) = _inputs(GEOMETRIES[0], 2, 77, torch.bfloat16)
-    x.requires_grad_(True)
-    out = head_rms_norm_rotary(x, head_dim, EPS, weight, cos, sin)
-    assert out.is_contiguous() and out.shape == (2, 16, 77, head_dim), (out.shape, out.stride())
-    transposed = cotangent.to(torch.bfloat16).transpose(1, 2).contiguous().transpose(1, 2)
+    case = _Case(GEOMETRIES[0], 2, 77)
+    x = case.x.detach().requires_grad_(True)
+    out = head_rms_norm_rotary(x, case.head_dim, EPS, case.weight, case.cos, case.sin)
+    assert out.is_contiguous() and out.shape == (2, 16, 77, case.head_dim), (out.shape, out.stride())
+    cotangent = case.cotangents[0]
+    transposed = cotangent.transpose(1, 2).contiguous().transpose(1, 2)
     (strided,) = torch.autograd.grad(out, x, transposed, retain_graph=True)
-    (plain,) = torch.autograd.grad(out, x, cotangent.to(torch.bfloat16).contiguous())
+    (plain,) = torch.autograd.grad(out, x, cotangent.contiguous())
     assert torch.equal(strided, plain)
 
 
 def test_a_frozen_weight_takes_no_gradient():
-    x, weight, cos, sin, head_dim, _, (cotangent, _) = _inputs(GEOMETRIES[3], 1, 33, torch.bfloat16)
-    x.requires_grad_(True)
-    out = head_rms_norm_rotary(x, head_dim, EPS, weight, cos, sin)
-    out.backward(cotangent.to(torch.bfloat16))
-    assert weight.grad is None and x.grad is not None
+    case = _Case(GEOMETRIES[3], 1, 33)
+    case.norm.weight.requires_grad_(False)
+    x = case.x.detach().requires_grad_(True)
+    head_rms_norm_rotary(x, case.head_dim, EPS, case.weight, case.cos, case.sin).backward(case.cotangents[0])
+    assert case.norm.weight.grad is None and x.grad is not None
 
 
 class _Altered:
@@ -190,8 +256,7 @@ def test_a_wrong_kernel_fails():
     )
     for name, index, alter, geometry in wrong:
         with patch.object(hnr, name, _Altered(getattr(hnr, name), index, alter)):
-            worst = max(kernel_error for kernel_error, _ in _errors(_kernel, geometry, 2, 77, torch.bfloat16))
-        assert worst > WRONG_ERROR_MIN, (name, index, geometry[0], worst)
+            assert _mismatches(_Case(geometry, 2, 77)), (name, index, geometry[0])
 
 
 def _compiled_binaries(kernel) -> int:
@@ -204,45 +269,33 @@ def test_the_warm_up_compiles_every_binary_a_step_runs():
     kernels = (hnr._forward_kernel, hnr._backward_kernel)
     for kernel in kernels:
         kernel.device_caches.clear()
-    for _name, _layer_type, _heads, head_dim, weighted, emit_values in GEOMETRIES:
-        dtype = torch.bfloat16 if weighted else None
+    for _name, _layer_type, _heads, head_dim, weighted, rotated, emit_values in GEOMETRIES:
         warm_head_norm_rotary_kernels(
-            torch.device("cuda"), HeadNormLaunch(torch.bfloat16, dtype, dtype, head_dim, emit_values)
+            torch.device("cuda"),
+            HeadNormLaunch(
+                torch.bfloat16,
+                torch.bfloat16 if weighted else None,
+                torch.bfloat16 if rotated else None,
+                head_dim,
+                emit_values,
+            ),
         )
     warm = [_compiled_binaries(kernel) for kernel in kernels]
     for geometry in GEOMETRIES:
-        for batch, seq in TOKEN_SHAPES:
+        for batch, seq in TOKEN_SHAPES[:5]:
             for frozen in (False, True):
-                x, weight, cos, sin, head_dim, emit_values, cotangents = _inputs(geometry, batch, seq, torch.bfloat16)
-                x.requires_grad_(True)
-                if weight is not None:
-                    weight.requires_grad_(not frozen)
-                outs = _kernel(x, head_dim, weight, cos, sin, emit_values)
-                strided = [c.to(torch.bfloat16).transpose(1, 2).contiguous().transpose(1, 2) for c in cotangents]
+                case = _Case(geometry, batch, seq)
+                if case.weight is not None:
+                    case.norm.weight.requires_grad_(not frozen)
+                x = case.x.detach().requires_grad_(True)
+                outs = case.fused(x)
+                strided = [c.transpose(1, 2).contiguous().transpose(1, 2) for c in case.cotangents]
                 torch.autograd.grad(outs, x, strided[: len(outs)])
     assert [_compiled_binaries(kernel) for kernel in kernels] == warm, "a shape compiled a new binary"
 
 
-def test_the_output_takes_upstreams_dtype():
-    """Upstream's rotary multiplies heads in the projection's dtype by the tables, so its keys take their promotion
-    (fp32 under autocast over fp32 parameters) and its values the projection's dtype."""
-    geometry = GEOMETRIES[4]
-    for dtype, table_dtype in (
-        (torch.bfloat16, torch.float32),
-        (torch.float16, torch.bfloat16),
-        (torch.float32, torch.bfloat16),
-    ):
-        x, weight, cos, sin, head_dim, _, _ = _inputs(geometry, 1, 33, dtype)
-        cos, sin = cos.to(table_dtype), sin.to(table_dtype)
-        keys, values = key_value_rms_norm_rotary(x, head_dim, EPS, weight, cos, sin, EPS)
-        heads = F.rms_norm(x.view(*x.shape[:-1], -1, head_dim), (head_dim,), weight, EPS)
-        upstream = gemma4_modeling.apply_rotary_pos_emb(heads, cos, sin, unsqueeze_dim=2).transpose(1, 2)
-        assert (keys.dtype, values.dtype) == (upstream.dtype, dtype), (dtype, table_dtype, keys.dtype, values.dtype)
-        assert fro_rel_err(keys, upstream) <= 1e-2, (dtype, table_dtype, fro_rel_err(keys, upstream))
-
-
 def _tiny_model(dtype: torch.dtype, seed: int = 0) -> Gemma4ForCausalLM:
-    """Gemma 4 at its release head widths: a sliding layer and a global one with keys as values."""
+    """Gemma 4 at its release head widths, a sliding layer and a global one with keys as values, on Halo's Liger norm."""
     torch.manual_seed(seed)
     config = Gemma4TextConfig(
         **TINY_GEMMA4_WIDE_HEAD_CONFIG,
@@ -250,64 +303,65 @@ def _tiny_model(dtype: torch.dtype, seed: int = 0) -> Gemma4ForCausalLM:
         attention_k_eq_v=True,
         attn_implementation="eager",
     )
-    return Gemma4ForCausalLM(config).to(device="cuda", dtype=dtype).train()
+    return _native(Gemma4ForCausalLM(config).to(device="cuda", dtype=dtype).train())
 
 
-def _loss_and_grads(model, *, upstream: bool) -> tuple[float, dict[str, torch.Tensor]]:
-    """One training step's loss and gradients, through upstream's attention forward or the fused one."""
+_EAGER_ATTENTION = gemma4_modeling.eager_attention_forward
+
+
+def _layout_blind_attention(module, query, key, value, *args, **kwargs):
+    """Upstream's eager attention on contiguous copies: its matmuls may pick another kernel for upstream's transposed
+    views than for the kernels' head-major outputs, which is the attention's arithmetic, not the norms'."""
+    return _EAGER_ATTENTION(module, query.contiguous(), key.contiguous(), value.contiguous(), *args, **kwargs)
+
+
+def _loss_and_grads(model, *, upstream: bool) -> list[torch.Tensor]:
+    """One training step's loss and every gradient, through upstream's attention forward or the installed patch."""
     model.zero_grad(set_to_none=True)
     ids = torch.randint(0, model.config.vocab_size, (2, 96), device="cuda", generator=_generator(5))
-    forward = gemma4.UPSTREAM_ATTENTION_FORWARD if upstream else gemma4._fused_attention_forward
-    with patch.object(gemma4_modeling.Gemma4TextAttention, "forward", forward):
+    stock = patch.object(gemma4_modeling.Gemma4TextAttention, "forward", gemma4.UPSTREAM_ATTENTION_FORWARD)
+    with (
+        stock if upstream else contextlib.nullcontext(),
+        patch.object(gemma4_modeling, "eager_attention_forward", _layout_blind_attention),
+    ):
         loss = model(input_ids=ids, labels=ids).loss
         loss.backward()
-    return loss.item(), {name: p.grad.double() for name, p in model.named_parameters() if p.grad is not None}
+    return [loss.detach(), *(p.grad for p in model.parameters() if p.grad is not None)]
 
 
-def _total_error(grads: dict[str, torch.Tensor], reference: dict[str, torch.Tensor]) -> float:
-    assert grads.keys() == reference.keys(), sorted(set(grads) ^ set(reference))
-    return sum(fro_rel_err(grads[name], reference[name]) for name in reference)
-
-
-def test_model_bf16_error_is_no_worse_than_upstreams():
-    """Against an fp64 copy of the same bf16 weights, through upstream's forward."""
-    model = _tiny_model(torch.bfloat16)
-    exact_loss, exact = _loss_and_grads(copy.deepcopy(model).double(), upstream=True)
-    upstream_loss, upstream = _loss_and_grads(model, upstream=True)
+def _counting_kernel_calls():
     calls = []
     real = gemma4.head_rms_norm_rotary
-    with patch.object(gemma4, "head_rms_norm_rotary", lambda *a, **k: calls.append(1) or real(*a, **k)):
-        loss, grads = _loss_and_grads(model, upstream=False)
-    assert calls, "the fused forward never reached the kernel"
-    kernel_error, upstream_error = _total_error(grads, exact), _total_error(upstream, exact)
-    assert kernel_error <= MODEL_ERROR_RATIO_MAX * upstream_error, (kernel_error, upstream_error)
-    assert abs(loss - exact_loss) <= MODEL_LOSS_TOL * abs(exact_loss), (loss, upstream_loss, exact_loss)
+    return calls, patch.object(gemma4, "head_rms_norm_rotary", lambda *a, **k: calls.append(1) or real(*a, **k))
 
 
-def test_model_matches_upstream_at_fp32():
-    model = _tiny_model(torch.float32)
-    upstream_loss, upstream = _loss_and_grads(model, upstream=True)
-    loss, grads = _loss_and_grads(model, upstream=False)
-    assert abs(loss - upstream_loss) <= FP32_MODEL_TOL * abs(upstream_loss), (loss, upstream_loss)
-    worst = max(fro_rel_err(grads[name], upstream[name]) for name in upstream)
-    assert worst <= FP32_MODEL_TOL, worst
+def _assert_identical(got: list[torch.Tensor], want: list[torch.Tensor]) -> None:
+    assert len(got) == len(want), (len(got), len(want))
+    differing = [i for i, (a, b) in enumerate(zip(got, want, strict=True)) if not torch.equal(a, b)]
+    assert not differing, f"{len(differing)} of {len(want)} tensors differ (index 0 is the loss): {differing[:10]}"
 
 
-def test_frozen_norms_and_recompute_match_a_plain_run():
-    """Frozen q/k norms take no gradient, and a reentrant recompute of each decoder layer reproduces the plain step."""
-    model = _tiny_model(torch.float32)
+def test_model_is_upstreams_bit_for_bit():
+    for dtype in (torch.bfloat16, torch.float32):
+        model = _tiny_model(dtype)
+        want = _loss_and_grads(model, upstream=True)
+        calls, counted = _counting_kernel_calls()
+        with counted:
+            got = _loss_and_grads(model, upstream=False)
+        assert calls, "the installed forward never reached the kernel"
+        _assert_identical(got, want)
+
+
+def test_frozen_norms_and_recompute_are_upstreams_bit_for_bit():
+    """Frozen q/k norms take no gradient, and a reentrant recompute of each decoder layer reproduces upstream's step."""
+    model = _tiny_model(torch.bfloat16)
     for name, parameter in model.named_parameters():
         parameter.requires_grad_(not name.endswith(("q_norm.weight", "k_norm.weight")))
-    _, plain = _loss_and_grads(model, upstream=False)
-    _, upstream = _loss_and_grads(model, upstream=True)
-    assert plain.keys() == upstream.keys(), sorted(set(plain) ^ set(upstream))
-    assert not [name for name in plain if name.endswith(("q_norm.weight", "k_norm.weight"))]
-    assert max(fro_rel_err(plain[name], upstream[name]) for name in upstream) <= FP32_MODEL_TOL
+    want = _loss_and_grads(model, upstream=True)
+    _assert_identical(_loss_and_grads(model, upstream=False), want)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
     model.train()
-    _, recomputed = _loss_and_grads(model, upstream=False)
-    worst = max(fro_rel_err(recomputed[name], plain[name]) for name in plain)
-    assert worst <= FP32_MODEL_TOL, worst
+    _assert_identical(_loss_and_grads(model, upstream=False), want)
 
 
 def test_the_model_warm_up_covers_its_attention():
@@ -316,8 +370,6 @@ def test_the_model_warm_up_covers_its_attention():
         kernel.device_caches.clear()
     warm_gemma4_attention_kernels(model)
     warm = [_compiled_binaries(kernel) for kernel in (hnr._forward_kernel, hnr._backward_kernel)]
-    for parameter in model.parameters():
-        parameter.requires_grad_(True)
     _loss_and_grads(model, upstream=False)
     for name, parameter in model.named_parameters():
         parameter.requires_grad_("norm" not in name)
@@ -341,12 +393,24 @@ def test_the_model_warm_up_covers_fp32_parameters_under_autocast():
     assert [_compiled_binaries(kernel) for kernel in (hnr._forward_kernel, hnr._backward_kernel)] == warm
 
 
+def test_autocast_over_fp32_parameters_is_upstreams_bit_for_bit():
+    model = _tiny_model(torch.float32)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        want = _loss_and_grads(model, upstream=True)
+        _assert_identical(_loss_and_grads(model, upstream=False), want)
+
+
 @gpu_test_main(exact_world_size=1, prefix="head_norm_rotary", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     apply_gemma4_patches()
-    record_check(checks, "bf16_error_is_no_worse_than_upstreams", test_bf16_error_is_no_worse_than_upstreams)
-    record_check(checks, "fp32_matches_fp64", test_fp32_matches_fp64)
+    record_check(
+        checks,
+        "the_norm_matches_torchs_fused_rms_norm_and_its_rstd",
+        test_the_norm_matches_torchs_fused_rms_norm_and_its_rstd,
+    )
+    record_check(checks, "bf16_is_upstreams_bit_for_bit", test_bf16_is_upstreams_bit_for_bit)
+    record_check(checks, "every_dtype_pair_is_upstreams_bit_for_bit", test_every_dtype_pair_is_upstreams_bit_for_bit)
     record_check(
         checks,
         "outputs_are_head_major_and_take_strided_cotangents",
@@ -357,14 +421,17 @@ def run(ctx) -> dict:
     record_check(
         checks, "the_warm_up_compiles_every_binary_a_step_runs", test_the_warm_up_compiles_every_binary_a_step_runs
     )
+    record_check(checks, "model_is_upstreams_bit_for_bit", test_model_is_upstreams_bit_for_bit)
     record_check(
-        checks, "model_bf16_error_is_no_worse_than_upstreams", test_model_bf16_error_is_no_worse_than_upstreams
+        checks,
+        "frozen_norms_and_recompute_are_upstreams_bit_for_bit",
+        test_frozen_norms_and_recompute_are_upstreams_bit_for_bit,
     )
-    record_check(checks, "model_matches_upstream_at_fp32", test_model_matches_upstream_at_fp32)
     record_check(
-        checks, "frozen_norms_and_recompute_match_a_plain_run", test_frozen_norms_and_recompute_match_a_plain_run
+        checks,
+        "autocast_over_fp32_parameters_is_upstreams_bit_for_bit",
+        test_autocast_over_fp32_parameters_is_upstreams_bit_for_bit,
     )
-    record_check(checks, "the_output_takes_upstreams_dtype", test_the_output_takes_upstreams_dtype)
     record_check(checks, "the_model_warm_up_covers_its_attention", test_the_model_warm_up_covers_its_attention)
     record_check(
         checks,

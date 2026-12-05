@@ -8,7 +8,7 @@ import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
 
 from halo.kernels.head_norm_rotary import key_value_rms_norm_rotary
 
-HEAD_DIM = 16
+HEAD_DIM = 128
 EPS = 1e-6
 # (projection, rotary tables): fp16 and fp32 alone, as the interpreter's bf16 store does not round as a GPU's does.
 DTYPE_PAIRS = (
@@ -17,7 +17,7 @@ DTYPE_PAIRS = (
     (torch.float16, torch.float16),
     (torch.float32, torch.float32),
 )
-# The kernel rounds the keys once where upstream rounds them twice.
+# Against upstream's own Gemma4RMSNorm, whose arithmetic differs from torch's fused norm that the kernel follows.
 ERROR_MAX = 2e-3
 
 
@@ -40,6 +40,8 @@ def compare(dtype: torch.dtype, table_dtype: torch.dtype, kernel: Callable = key
     v_norm = gemma4_modeling.Gemma4RMSNorm(HEAD_DIM, with_scale=False)
     with torch.no_grad():
         k_norm.weight.copy_(1 + 0.3 * torch.randn(HEAD_DIM, generator=generator))
+    # The weight gradient is torch's fused RMSNorm backward, which has no CPU kernel.
+    k_norm.weight.requires_grad_(False)
     angles = torch.randn(2, 5, HEAD_DIM // 2, generator=generator)
     cos, sin = (torch.cat([table, table], dim=-1).to(table_dtype) for table in (angles.cos(), angles.sin()))
     keys, values = kernel(x, HEAD_DIM, EPS, k_norm.weight, cos, sin, EPS)

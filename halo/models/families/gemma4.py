@@ -1,7 +1,7 @@
 """Gemma 4's text attention with its per-head q/k/v RMSNorms and rotary on the fused kernels: each projection is read once
-and written head-major, where upstream runs some twenty unfused kernels per layer. An input off CUDA or in fp64, or a
-norm weight its own FSDP2 unit leaves sharded, runs upstream's own forward; ``HALO_GEMMA4_HEAD_NORM_ROTARY=0`` leaves
-upstream's class as it is."""
+and written head-major, bit for bit what upstream computes over torch's fused RMSNorm. An input off CUDA or in fp64, a
+norm off torch's fused RMSNorm, or a norm weight its own FSDP2 unit leaves sharded runs upstream's own forward;
+``HALO_GEMMA4_HEAD_NORM_ROTARY=0`` leaves upstream's class as it is."""
 
 import functools
 import logging
@@ -56,10 +56,18 @@ def _kernel_calls(attention: nn.Module) -> tuple[tuple[str, bool, bool], ...]:
 
 
 def _kernel_refusal(attention: nn.Module, device: torch.device) -> str | None:
-    """Why the kernels cannot read ``attention``'s norms as they stand, or ``None``."""
+    """Why the kernels cannot stand in for ``attention``'s norms bit for bit, or ``None``."""
     if not attention.is_kv_shared_layer and attention.v_proj is None and attention.v_norm.with_scale:
         return "v_norm carries a scale, which the kernel reading values off the key projection does not apply"
-    for name, _rotates, _emits_values in _kernel_calls(attention):
+    for name, _rotates, emits_values in _kernel_calls(attention):
+        for norm_name in (name, "v_norm") if emits_values else (name,):
+            norm = getattr(attention, norm_name)
+            # Halo's Liger norm (use_liger_kernel) runs torch's fused F.rms_norm, the arithmetic the kernels reproduce.
+            if getattr(norm, "native_rms_casting_mode", None) != "gemma":
+                return (
+                    f"{norm_name} runs {type(norm).__name__}'s own arithmetic, not torch's fused RMSNorm in Gemma's "
+                    "casting (use_liger_kernel), which the kernels reproduce bit for bit"
+                )
         norm = getattr(attention, name)
         if not norm.with_scale:
             continue
