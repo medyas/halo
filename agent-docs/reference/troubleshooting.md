@@ -365,4 +365,5 @@ Halo's fused kernels, the MoE ones, the hyper-connection ones and the flex-slidi
 - **Head-norm rotary kernels** (`halo/kernels/head_norm_rotary.py`, Gemma 4's attention): `HALO_GEMMA4_HEAD_NORM_ROTARY=0` runs upstream's forward.
 - **Sandwich-norm kernels** (`halo/kernels/sandwich_norms.py`, Gemma 4's MoE decoder layers): `HALO_GEMMA4_SANDWICH_NORMS=0` runs upstream's forward.
 - **Native RMSNorm** (a Liger role): `liger_kernel_config: {rms_norm: false}` keeps the family's own norm, and `use_liger_kernel: false` turns off every Liger role.
+- **Softcapped head** (`halo/kernels/softcapped_cross_entropy.py`, Gemma 4's head under the scoped cross-entropy): `HALO_SOFTCAPPED_HEAD=0` keeps the model's own head and loss.
 - **Fused weighted un-permute and routing sort** (`halo/kernels/moe_permute.py` and the counting sort of `halo/kernels/moe_route_sort.py`, on every grouped-GEMM path): no switch of their own. `use_grouped_gemm: false` avoids both by running the per-expert loop instead of the grouped path. That costs throughput, most with many local experts per rank ([Grouped GEMM](../optimization/grouped-gemm.md#grouped-vs-the-loop-path)).
