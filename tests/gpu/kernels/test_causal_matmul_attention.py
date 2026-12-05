@@ -1,10 +1,11 @@
 #!/usr/bin/env python
-"""Tiled causal matmul attention, which ``sdpa_flex_sliding`` runs a mem-efficient-only global call without a mask on:
-its output and input gradients against fp64 at Gemma 4's global shape within mem-efficient SDPA's error, across tile
+"""Tiled causal matmul attention, which ``sdpa_flex_sliding`` runs a mem-efficient-only global call without a mask on
+under ``HALO_TILED_GLOBAL_ATTENTION`` (off by default, where such a call keeps matmul attention): its output and input gradients against fp64 at Gemma 4's global shape within mem-efficient SDPA's error, across tile
 plans, the calls it takes and refuses, no kernel compile after the warm-up, and a peak no higher than the path it
 replaces at the largest batch of each length.
 """
 
+import os
 from unittest.mock import patch
 
 import torch
@@ -31,6 +32,8 @@ MEMORY_CASES = ((1024, 16), (2048, 8), (4096, 4), (8192, 2), (16384, 1), (32768,
 GLOBAL_LAYERS = 5
 # A peak above the replaced path's by more than this fraction fails.
 PEAK_GROWTH = 0.15
+# The tiled route is opt-in: it changes the bf16 arithmetic.
+OPTED_IN = {"HALO_TILED_GLOBAL_ATTENTION": "1"}
 
 
 def _rms_normed(*shape, generator, dtype=torch.bfloat16) -> torch.Tensor:
@@ -66,6 +69,7 @@ def _flex_call(q, k, v, mask=None, **kwargs):
     )[0]
 
 
+@patch.dict(os.environ, OPTED_IN)
 def test_matches_fp64_within_mem_efficient_sdpa_error():
     """Output and input gradients against fp64, each within 1.5x mem-efficient SDPA's own error, the bound the matmul
     path it replaces holds, at every tile plan."""
@@ -123,6 +127,7 @@ def test_frozen_inputs_and_no_grad_change_nothing():
         assert torch.equal(causal_matmul_attention(q, k, v, 1.0), full[0]), "no_grad"
 
 
+@patch.dict(os.environ, OPTED_IN)
 def test_dispatch_takes_only_causal_square_calls():
     """The mem-efficient-only global calls attending causally take the tiled path: no mask, or one exactly causal per
     row. A padded or packed mask, an explicit non-causal call, a query count other than the key count and fp64 keep
@@ -187,6 +192,7 @@ def _gemma4_config(layer_types: list[str]) -> Gemma4TextConfig:
     )
 
 
+@patch.dict(os.environ, OPTED_IN)
 def test_every_global_layer_runs_tiled_at_batch_above_one():
     """Gemma 4 26B-A4B's layer pattern (five sliding layers to one global, five global): rows of exactly the batch's
     length, with the collator's all-ones mask or none, run every global layer on the tiled path at batch 2 and 4. A
@@ -254,6 +260,7 @@ def test_no_compile_after_the_warm_up():
     assert _compiled_binaries() == warmed, f"{_compiled_binaries() - warmed} binaries compiled after the warm-up"
 
 
+@patch.dict(os.environ, OPTED_IN)
 def test_the_model_warm_up_compiles_the_tiled_kernels():
     """``warm_flex_sliding_kernels``, which every load runs, warms them for a model with a 512-wide global layer."""
     config = _gemma4_config(["full_attention"])
@@ -261,6 +268,27 @@ def test_the_model_warm_up_compiles_the_tiled_kernels():
     _clear_kernel_caches()
     warm_flex_sliding_kernels(Gemma4ForCausalLM(config), dtype=torch.bfloat16)
     assert _compiled_binaries() == 4, _compiled_binaries()
+
+
+@patch.dict(os.environ, {"HALO_TILED_GLOBAL_ATTENTION": "0"})
+def test_the_default_keeps_causal_calls_on_matmul_attention():
+    """Off the opt-in, a causal global call within the budget runs the base's matmul attention, output and gradients
+    bitwise, and the model warm-up compiles no tiled kernel."""
+    calls = []
+    q, k, v, grad = _inputs(300, 2, seed=6)
+    with patch.object(
+        causal_matmul._CausalMatmulAttention, "apply", _counting(causal_matmul._CausalMatmulAttention.apply, calls)
+    ):
+        got = _grads(_flex_call(q, k, v), grad, (q, k, v))
+    want = _grads(sdpa_flex_sliding._matmul_global_attention(q, k, v, None, 1.0, True), grad, (q, k, v))
+    assert calls == [], "the default ran the tiled path"
+    for name, g, w in zip(("output", "query grad", "key grad", "value grad"), got, want, strict=True):
+        assert torch.equal(g, w), name
+    config = _gemma4_config(["full_attention"])
+    config._attn_implementation = register_flex_sliding_attention()
+    _clear_kernel_caches()
+    warm_flex_sliding_kernels(Gemma4ForCausalLM(config), dtype=torch.bfloat16)
+    assert _compiled_binaries() == 0, _compiled_binaries()
 
 
 def _peak_gib(step) -> float:
@@ -272,6 +300,7 @@ def _peak_gib(step) -> float:
     return torch.cuda.max_memory_allocated() / 2**30
 
 
+@patch.dict(os.environ, OPTED_IN)
 def test_peak_is_no_higher_than_the_replaced_path():
     """At the largest batch of each length, a step over Gemma 4 26B-A4B's five global layers (every forward, then the
     backward, as without gradient checkpointing) peaks within PEAK_GROWTH of the path the calls took before: matmul
@@ -337,6 +366,11 @@ def run(ctx) -> dict:
         checks, "the_model_warm_up_compiles_the_tiled_kernels", test_the_model_warm_up_compiles_the_tiled_kernels
     )
     record_check(checks, "peak_is_no_higher_than_the_replaced_path", test_peak_is_no_higher_than_the_replaced_path)
+    record_check(
+        checks,
+        "the_default_keeps_causal_calls_on_matmul_attention",
+        test_the_default_keeps_causal_calls_on_matmul_attention,
+    )
     return {"checks": checks}
 
 

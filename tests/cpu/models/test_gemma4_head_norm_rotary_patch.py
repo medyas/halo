@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """The Gemma 4 head-norm rotary patch reaches Gemma 4 alone, the knob leaves upstream's attention alone, a model off CUDA
 or a norm the kernels cannot read runs upstream's own forward, the replacement forward, over eager forms of the kernels,
-is upstream's bit for bit on the sliding, global (keys as values), KV-shared and cached paths, and the warm-up plans
-exactly the kernel forms those paths reach. The kernels' numerics are the GPU suite's."""
+is upstream's bit for bit on the sliding, global (keys as values), KV-shared and cached paths, the warm-up plans
+exactly the kernel forms those paths reach, and its self-check sends a layer whose kernel form differs from upstream's
+to upstream's forward. The kernels' numerics are the GPU suite's."""
 
 import copy
 import logging
@@ -340,7 +341,7 @@ def _planned_launches(model: nn.Module) -> set[HeadNormLaunch]:
         launch
         for module in model.modules()
         if isinstance(module, _ATTENTION)
-        for launch in gemma4._kernel_launches(module)
+        for _name, launch in gemma4._named_kernel_launches(module)
     }
 
 
@@ -395,6 +396,125 @@ def test_the_launch_check_sees_a_missed_compute_dtype(monkeypatch):
     reached = _recorded_launches(model, autocast_dtype=torch.float16)
     monkeypatch.setattr(gemma4, "_compute_dtypes", lambda stored: (stored, torch.bfloat16))
     assert not reached <= _planned_launches(model)
+
+
+def _torch_fused_norm_rotary(heads, eps, weight=None, cos=None, sin=None):
+    """The kernels' contract on CPU, over a ``[B, S, H, D]`` view: torch's ``F.rms_norm`` in Gemma's casting,
+    upstream's rotary, the transpose."""
+    shape = heads.shape[-1:]
+    if weight is not None and weight.dtype != heads.dtype:
+        normed = torch.nn.functional.rms_norm(heads.float(), shape, weight.float(), eps).type_as(heads)
+    else:
+        normed = torch.nn.functional.rms_norm(heads, shape, weight, eps)
+    if cos is not None:
+        normed = gemma4_modeling.apply_rotary_pos_emb(normed, cos, sin, unsqueeze_dim=2)
+    return normed.transpose(1, 2)
+
+
+def _torch_fused_heads(x, head_dim, eps, weight=None, cos=None, sin=None):
+    return _torch_fused_norm_rotary(x.view(*x.shape[:-1], -1, head_dim), eps, weight, cos, sin)
+
+
+def _torch_fused_keys_and_values(x, head_dim, eps, weight, cos, sin, values_eps):
+    # One view feeds both norms, as upstream's does: an fp32 run sums their gradients in the same order.
+    heads = x.view(*x.shape[:-1], -1, head_dim)
+    return _torch_fused_norm_rotary(heads, eps, weight, cos, sin), _torch_fused_norm_rotary(heads, values_eps)
+
+
+def _probe_cases() -> list[tuple[nn.Module, str, HeadNormLaunch]]:
+    """Every kernel form of every geometry, each with a layer and norm reaching it, fp32 storage so every compute
+    dtype shows."""
+    cases = {}
+    for geometry in sorted(_GEOMETRIES):
+        for attention in _attentions(_GEOMETRIES[geometry]):
+            for name, launch in gemma4._named_kernel_launches(attention):
+                cases.setdefault(launch, (attention, name, launch))
+    return list(cases.values())
+
+
+def test_the_self_check_passes_the_kernels_contract(monkeypatch):
+    """Kernels computing exactly upstream's chain pass on every form: no false alarm sends a layer to upstream."""
+    monkeypatch.setattr(gemma4, "head_rms_norm_rotary", _torch_fused_heads)
+    monkeypatch.setattr(gemma4, "key_value_rms_norm_rotary", _torch_fused_keys_and_values)
+    cases = _probe_cases()
+    assert {launch.emit_values for _, _, launch in cases} == {False, True}
+    assert {launch.weight_dtype for _, _, launch in cases} >= {None, torch.float32, torch.bfloat16}
+    for attention, name, launch in cases:
+        assert gemma4._kernel_mismatch(attention, name, torch.device("cpu"), launch) is None, launch
+
+
+def _gradient_scaled(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor``'s values, with the gradient flowing back to it scaled by ``1 + 2**-6``."""
+    return tensor + (tensor - tensor.detach()) * 2**-6
+
+
+_PERTURBED_HEADS = {
+    "output": lambda x, head_dim, eps, weight=None, cos=None, sin=None: (
+        _torch_fused_heads(x, head_dim, eps, weight, cos, sin) * 2
+    ),
+    "input gradient": lambda x, head_dim, eps, weight=None, cos=None, sin=None: _torch_fused_heads(
+        _gradient_scaled(x), head_dim, eps, weight, cos, sin
+    ),
+    "weight gradient": lambda x, head_dim, eps, weight=None, cos=None, sin=None: _torch_fused_heads(
+        x, head_dim, eps, _gradient_scaled(weight), cos, sin
+    ),
+}
+
+
+@pytest.mark.parametrize("stage", sorted(_PERTURBED_HEADS))
+def test_the_self_check_names_the_stage_that_differs(monkeypatch, stage):
+    monkeypatch.setattr(gemma4, "head_rms_norm_rotary", _PERTURBED_HEADS[stage])
+    attention, name, launch = next(
+        case for case in _probe_cases() if not case[2].emit_values and case[2].weight_dtype == torch.float32
+    )
+    assert gemma4._kernel_mismatch(attention, name, torch.device("cpu"), launch) == stage
+
+
+def _reached(attentions: list[nn.Module]) -> dict:
+    """What the warm-up probes: each kernel form, to the layers reaching it and the norm each reaches it through."""
+    reached = {}
+    for attention in attentions:
+        for name, launch in gemma4._named_kernel_launches(attention):
+            reached.setdefault((torch.device("cpu"), launch), {}).setdefault(attention, name)
+    return reached
+
+
+def test_a_mismatched_form_sends_its_layers_to_upstream_with_a_warning(monkeypatch, caplog):
+    """A form a GPU computes off upstream's bits (keys as values here, the global layers') sends every layer reaching
+    it to upstream's forward, warned at the check and once at the forward; the other layers keep the kernels."""
+    probed = []
+
+    def mismatch(attention, name, device, launch):
+        probed.append(launch)
+        return "weight gradient" if launch.emit_values else None
+
+    monkeypatch.setattr(gemma4, "_kernel_mismatch", mismatch)
+    attentions = _attentions(_GEOMETRIES["keys_as_values"])
+    reached = _reached(attentions)
+    with caplog.at_level(logging.WARNING, logger=gemma4.__name__):
+        gemma4._route_mismatches_upstream(reached)
+        assert sorted(probed, key=str) == sorted((launch for _, launch in reached), key=str), "each form once"
+        forward = _stand_in_dispatch(monkeypatch)
+        routes = [forward(attention, _hidden()) for attention in attentions]
+        forward(attentions[1], _hidden())
+    assert routes == ["upstream" if attention.v_proj is None else "fused" for attention in attentions]
+    assert "upstream" in routes and "fused" in routes
+    warnings = [record.getMessage() for record in caplog.records if record.name == gemma4.__name__]
+    emitting = {launch for _, launch in reached if launch.emit_values}
+    assert len(warnings) == len(emitting) + 1, warnings
+    assert all("weight gradient differs from upstream's" in warning for warning in warnings), warnings
+
+
+def test_layers_off_torchs_fused_norm_are_not_probed(monkeypatch):
+    """Upstream's own norm already sends such a layer to upstream's forward, and its arithmetic is not the kernels'."""
+
+    def mismatch(*_args):
+        raise AssertionError("a layer off torch's fused RMSNorm was probed")
+
+    monkeypatch.setattr(gemma4, "_kernel_mismatch", mismatch)
+    attentions = _attentions(_GEOMETRIES["keys_as_values"], liger_norms=False)
+    gemma4._route_mismatches_upstream(_reached(attentions))
+    assert not any(hasattr(attention, gemma4._MISMATCH_ATTR) for attention in attentions)
 
 
 @pytest.mark.parametrize("old_name", ["past_key_values", "cache_params"])

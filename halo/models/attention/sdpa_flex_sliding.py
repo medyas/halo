@@ -1,7 +1,7 @@
-"""The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention, sliding layers no longer than
-their window on FA3 or FlexAttention, wide-head global layers on tiled causal matmul attention where they attend
-causally, otherwise on matmul attention or, on packed rows past its budget, mem-efficient attention per document; the
-rest on ``sdpa``."""
+"""The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention, wide-head global layers on matmul
+attention or, on packed rows past its budget, mem-efficient attention per document; the rest on ``sdpa``. Opt-in
+routes that change the bf16 arithmetic: sliding layers no longer than their window on FA3 or FlexAttention, and
+causal wide-head global layers on tiled causal matmul attention."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 
 # Saved for backward per score: the fp32 softmax output and the 16-bit weights.
 _SAVED_BYTES_PER_SCORE = 6
-# 16 heads at 4,096 tokens per row; past it a masked global layer moves to mem-efficient attention.
+# 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient attention.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
@@ -524,10 +524,10 @@ def flex_sliding_attention(
     is_causal: bool | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Mem-efficient-only global calls attending causally (no mask, or one exactly causal per row) on tiled causal
-    matmul attention and the others within the budget on matmul attention, mem-efficient-only sliding calls with no
-    mask on FA3 or FlexAttention, masked causal calls on FlexAttention, wide-head ones past the budget on mem-efficient
-    attention per document, the rest on ``sdpa``."""
+    """Mem-efficient-only global calls within the budget on matmul attention, masked causal calls on FlexAttention,
+    wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``. Opted in, causal
+    mem-efficient-only global calls take tiled causal matmul attention and unmasked short sliding calls FA3 or
+    FlexAttention."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -545,11 +545,15 @@ def flex_sliding_attention(
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
     causal = module.is_causal if is_causal is None else is_causal
-    if mem_efficient_only and _attends_causally(query, key, attention_mask, causal):
+    if uses_tiled_global_attention() and mem_efficient_only and _attends_causally(query, key, attention_mask, causal):
         cast = to_autocast_dtype(query, key, value)
         if supports_causal_matmul(*cast, scale):
             return causal_matmul_attention(*cast, scale), None
-    if eligible and _is_short_sliding_call(query, key, attention_mask, sliding_window, causal):
+    if (
+        uses_short_sliding_attention()
+        and eligible
+        and _is_short_sliding_call(query, key, attention_mask, sliding_window, causal)
+    ):
         out = _short_sliding_attention(module, query, key, value, scaling, scale)
         if out is not None:
             return out, None
@@ -574,12 +578,14 @@ def flex_sliding_attention(
 def _sdpa_mask_within_window(
     *, kv_length: int, q_offset=0, kv_offset=0, local_size: int | None = None, **kwargs
 ) -> torch.Tensor | None:
-    """transformers' ``sdpa_mask``, minus a window no longer than the row: a sliding layer allows query ``q`` the keys
-    ``q - window < k <= q``, so over at most ``window`` keys from the row's start it allows every causal one (a chunk
-    as long holds them all too), yet transformers builds its mask from ``kv_length == window`` on. Such a row then
-    gets no mask unless padded or packed, as one shorter than the window does."""
+    """transformers' ``sdpa_mask``, minus a window no longer than the row while :func:`uses_short_sliding_attention`:
+    a sliding layer allows query ``q`` the keys ``q - window < k <= q``, so over at most ``window`` keys from the row's
+    start it allows every causal one (a chunk as long holds them all too), yet transformers builds its mask from
+    ``kv_length == window`` on. Such a row then gets no mask unless padded or packed, as one shorter than the window
+    does."""
     if (
-        local_size is not None
+        uses_short_sliding_attention()
+        and local_size is not None
         and kv_length <= local_size
         and all(isinstance(offset, int) and offset == 0 for offset in (q_offset, kv_offset))
     ):
@@ -593,16 +599,27 @@ def register_flex_sliding_attention() -> str:
         ALL_MASK_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, _sdpa_mask_within_window)
         logger.info(
             f"Registered attention '{SDPA_FLEX_SLIDING}': masked causal layers (sliding windows, packed "
-            "documents) on compiled block-sparse FlexAttention, unmasked sliding layers no longer than their "
-            "window on FA3 (Hopper) or FlexAttention, mem-efficient-only global layers on tiled causal "
-            "matmul attention where they attend causally, otherwise on matmul attention or, on packed rows past "
-            "its budget, per-document mem-efficient attention, the rest on SDPA."
+            "documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on matmul "
+            "attention or, on packed rows past its budget, per-document mem-efficient attention, the rest on SDPA; "
+            f"tiled global attention {'on' if uses_tiled_global_attention() else 'off'}, short sliding attention "
+            f"{'on' if uses_short_sliding_attention() else 'off'}."
         )
     return SDPA_FLEX_SLIDING
 
 
 def flex_sliding_enabled() -> bool:
     return env_flag("HALO_FLEX_SLIDING", True)
+
+
+def uses_tiled_global_attention() -> bool:
+    """Opt-in: tiled causal matmul attention on causal wide-head global calls, off base's matmul arithmetic."""
+    return env_flag("HALO_TILED_GLOBAL_ATTENTION", False)
+
+
+def uses_short_sliding_attention() -> bool:
+    """Opt-in: sliding rows no longer than their window lose their dense mask and run FA3 or FlexAttention, off
+    SDPA's arithmetic."""
+    return env_flag("HALO_SHORT_SLIDING_ATTENTION", False)
 
 
 def resolve_flex_sliding_attn_implementation(model_config, attn_implementation: str) -> str:
@@ -682,8 +699,9 @@ def warm_flex_sliding_kernels(
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
     cuda = _find_cuda_device(device)
-    if cuda is not None:
+    if cuda is not None and uses_tiled_global_attention():
         _warm_global_layer_kernels(model, dtype=dtype, device=cuda)
+    if cuda is not None and uses_short_sliding_attention():
         _warm_short_sliding_kernels(model, dtype=dtype, device=cuda)
     calls = flex_attention_calls(model)
     if not calls:  # no graph for a later mode to miss

@@ -2,8 +2,8 @@
 """The fused head-norm rotary kernels against upstream's ops over Halo's Liger norm (torch's fused ``F.rms_norm``), bit
 for bit: every output, input gradient and weight gradient at Gemma 4 26B-A4B's head geometries and its own rotary
 tables, in each dtype pair a run reaches and at every row count torch's weight-gradient kernel switches on; one binary
-per flag set whatever the batch or length; and a tiny Gemma 4 through the installed patch, frozen norms and recompute
-included, against upstream's forward."""
+per flag set whatever the batch or length; a tiny Gemma 4 through the installed patch, frozen norms and recompute
+included, against upstream's forward; and the warm-up's self-check passing every form on this GPU."""
 
 import contextlib
 import copy
@@ -400,6 +400,26 @@ def test_autocast_over_fp32_parameters_is_upstreams_bit_for_bit():
         _assert_identical(_loss_and_grads(model, upstream=False), want)
 
 
+def test_the_self_check_passes_every_form_on_this_gpu():
+    """The warm-up's probe finds every form upstream's bit for bit at the release's head widths and on a warmed model,
+    so no layer leaves the kernels: a false alarm would keep training exact but drop the fused kernels' speed."""
+    model = _tiny_model(torch.float32)
+    forms = {}
+    for module in model.modules():
+        if isinstance(module, gemma4_modeling.Gemma4TextAttention):
+            for name, launch in gemma4._named_kernel_launches(module):
+                forms.setdefault(launch, (module, name))
+    for launch, (module, name) in sorted(forms.items(), key=lambda item: str(item[0])):
+        for head_dim in (256, 512):
+            form = launch._replace(head_dim=head_dim)
+            assert gemma4._kernel_mismatch(module, name, torch.device("cuda"), form) is None, form
+    for dtype in (torch.bfloat16, torch.float32):
+        warmed = _tiny_model(dtype)
+        warm_gemma4_attention_kernels(warmed)
+        marked = [getattr(m, gemma4._MISMATCH_ATTR) for m in warmed.modules() if hasattr(m, gemma4._MISMATCH_ATTR)]
+        assert not marked, marked
+
+
 @gpu_test_main(exact_world_size=1, prefix="head_norm_rotary", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -433,6 +453,9 @@ def run(ctx) -> dict:
         test_autocast_over_fp32_parameters_is_upstreams_bit_for_bit,
     )
     record_check(checks, "the_model_warm_up_covers_its_attention", test_the_model_warm_up_covers_its_attention)
+    record_check(
+        checks, "the_self_check_passes_every_form_on_this_gpu", test_the_self_check_passes_every_form_on_this_gpu
+    )
     record_check(
         checks,
         "the_model_warm_up_covers_fp32_parameters_under_autocast",

@@ -1,10 +1,11 @@
 """Gemma 4's text attention with its per-head q/k/v RMSNorms and rotary on the fused kernels: each projection is read once
 and written head-major, bit for bit what upstream computes over torch's fused RMSNorm. An input off CUDA or in fp64, a
-norm off torch's fused RMSNorm, or a norm weight its own FSDP2 unit leaves sharded runs upstream's own forward;
-``HALO_GEMMA4_HEAD_NORM_ROTARY=0`` leaves upstream's class as it is."""
+norm off torch's fused RMSNorm, a norm weight its own FSDP2 unit leaves sharded, or a kernel form the load-time self-check
+finds off upstream's bits runs upstream's own forward; ``HALO_GEMMA4_HEAD_NORM_ROTARY=0`` leaves upstream's class."""
 
 import functools
 import logging
+from collections.abc import Callable, Iterator
 
 import torch
 import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
@@ -38,6 +39,8 @@ _UPSTREAM_PARAMETERS = (
     "kwargs",
 )
 _PATCHED_ATTR = "_halo_head_norm_rotary"
+# Set on an attention layer whose kernel forms the self-check found off upstream's bits: the reason it runs upstream's.
+_MISMATCH_ATTR = "_halo_head_norm_rotary_mismatch"
 
 _refusals_logged: set[str] = set()
 
@@ -55,8 +58,8 @@ def _kernel_calls(attention: nn.Module) -> tuple[tuple[str, bool, bool], ...]:
     return ("q_norm", True, False), ("k_norm", True, False), ("v_norm", False, False)
 
 
-def _kernel_refusal(attention: nn.Module, device: torch.device) -> str | None:
-    """Why the kernels cannot stand in for ``attention``'s norms bit for bit, or ``None``."""
+def _arithmetic_refusal(attention: nn.Module) -> str | None:
+    """Why the kernels' arithmetic is not ``attention``'s norms', or ``None``."""
     if not attention.is_kv_shared_layer and attention.v_proj is None and attention.v_norm.with_scale:
         return "v_norm carries a scale, which the kernel reading values off the key projection does not apply"
     for name, _rotates, emits_values in _kernel_calls(attention):
@@ -68,6 +71,15 @@ def _kernel_refusal(attention: nn.Module, device: torch.device) -> str | None:
                     f"{norm_name} runs {type(norm).__name__}'s own arithmetic, not torch's fused RMSNorm in Gemma's "
                     "casting (use_liger_kernel), which the kernels reproduce bit for bit"
                 )
+    return None
+
+
+def _kernel_refusal(attention: nn.Module, device: torch.device) -> str | None:
+    """Why the kernels cannot stand in for ``attention``'s norms bit for bit, or ``None``."""
+    refusal = getattr(attention, _MISMATCH_ATTR, None) or _arithmetic_refusal(attention)
+    if refusal is not None:
+        return refusal
+    for name, _rotates, _emits_values in _kernel_calls(attention):
         norm = getattr(attention, name)
         if not norm.with_scale:
             continue
@@ -135,39 +147,126 @@ def _compute_dtypes(stored: torch.dtype) -> tuple[torch.dtype, ...]:
     return (stored, torch.bfloat16, torch.float16) if stored == torch.float32 else (stored,)
 
 
-def _kernel_launches(attention: nn.Module) -> set[HeadNormLaunch]:
-    """Each form of the kernels :func:`_fused_attention_forward` runs for ``attention``, at every compute dtype of its
-    projections. A mixed-precision policy casts the norm weights and the rotary tables with them; autocast leaves both
-    stored, the tables in the embedding's dtype, which a load stores like the projections."""
+def _named_kernel_launches(attention: nn.Module) -> Iterator[tuple[str, HeadNormLaunch]]:
+    """``(norm, form)`` of each kernel form :func:`_fused_attention_forward` runs for ``attention``, at every compute
+    dtype of its projections. A mixed-precision policy casts the norm weights and the rotary tables with them; autocast
+    leaves both stored, the tables in the embedding's dtype, which a load stores like the projections."""
     stored = attention.q_proj.weight.dtype
-    launches = set()
     for name, rotates, emits_values in _kernel_calls(attention):
         norm = getattr(attention, name)
         stored_weight = norm.weight.dtype if norm.with_scale else None
         for dtype in _compute_dtypes(stored):
             for weight_dtype, table_dtype in ((dtype, dtype), (stored_weight, stored)):
-                launches.add(
-                    HeadNormLaunch(
-                        dtype,
-                        weight_dtype if norm.with_scale else None,
-                        table_dtype if rotates else None,
-                        attention.head_dim,
-                        emits_values,
-                    )
+                launch = HeadNormLaunch(
+                    dtype,
+                    weight_dtype if norm.with_scale else None,
+                    table_dtype if rotates else None,
+                    attention.head_dim,
+                    emits_values,
                 )
-    return launches
+                yield name, launch
+
+
+class _WeightOverride:
+    """A norm's attributes with ``weight`` in place of its own, for the norm's forward to read."""
+
+    def __init__(self, norm: nn.Module, weight: torch.Tensor | None):
+        self._norm = norm
+        self.weight = weight
+
+    def __getattr__(self, name: str):
+        return getattr(self._norm, name)
+
+
+def _stock_norm(norm: nn.Module, weight: torch.Tensor | None) -> Callable[[torch.Tensor], torch.Tensor]:
+    """``norm``'s own forward over ``weight``, called outside its module hooks so no FSDP2 unshard runs."""
+    forward = norm.forward
+    function = forward.func if isinstance(forward, functools.partial) else type(norm).forward
+    return functools.partial(function, _WeightOverride(norm, weight))
+
+
+def _kernel_mismatch(attention: nn.Module, name: str, device: torch.device, launch: HeadNormLaunch) -> str | None:
+    """The first of output, input gradient and weight gradient where ``launch`` differs from upstream's chain over
+    ``attention``'s ``name`` norm (its norm, rotary and transpose) on a seeded probe, or ``None``. Leaves nothing
+    behind."""
+    generator = torch.Generator().manual_seed(0)
+
+    def probe(*shape: int, dtype: torch.dtype) -> torch.Tensor:
+        return torch.randn(*shape, generator=generator).to(device=device, dtype=dtype)
+
+    head_dim, norm = launch.head_dim, getattr(attention, name)
+    # Two heads over 37 tokens: past one tile of rows and off a tile multiple.
+    x = probe(1, 37, 2 * head_dim, dtype=launch.dtype).requires_grad_()
+    weight = None
+    if launch.weight_dtype is not None:
+        weight = (1 + 0.1 * probe(head_dim, dtype=torch.float32)).to(launch.weight_dtype).requires_grad_()
+    cos = sin = None
+    if launch.table_dtype is not None:
+        angles = probe(1, 37, head_dim // 2, dtype=torch.float32).repeat(1, 1, 2)
+        cos, sin = angles.cos().to(launch.table_dtype), angles.sin().to(launch.table_dtype)
+    if launch.emit_values:
+        fused = key_value_rms_norm_rotary(x, head_dim, norm.eps, weight, cos, sin, attention.v_norm.eps)
+    else:
+        fused = (head_rms_norm_rotary(x, head_dim, norm.eps, weight, cos, sin),)
+    heads = x.view(1, 37, 2, head_dim)
+    keys = _stock_norm(norm, weight)(heads)
+    if cos is not None:
+        keys = gemma4_modeling.apply_rotary_pos_emb(keys, cos, sin, unsqueeze_dim=2)
+    stock = (keys.transpose(1, 2),)
+    if launch.emit_values:
+        stock += (_stock_norm(attention.v_norm, None)(heads).transpose(1, 2),)
+    inputs = (x,) if weight is None else (x, weight)
+    cotangents = [probe(*out.shape, dtype=out.dtype) for out in fused]
+    fused_grads = torch.autograd.grad(fused, inputs, cotangents)
+    stock_grads = torch.autograd.grad(stock, inputs, cotangents)
+    stages = (
+        ("output", fused, stock),
+        ("input gradient", fused_grads[:1], stock_grads[:1]),
+        ("weight gradient", fused_grads[1:], stock_grads[1:]),
+    )
+    for stage, got, want in stages:
+        if not all(torch.equal(a, b) for a, b in zip(got, want, strict=True)):
+            return stage
+    return None
+
+
+def _route_mismatches_upstream(reached: dict[tuple[torch.device, HeadNormLaunch], dict[nn.Module, str]]) -> None:
+    """Probe each kernel form in ``reached`` (to the layers reaching it, each with the norm it reaches it through) once,
+    against the first layer whose norms the kernels' arithmetic serves, and mark every such layer reaching a form that
+    differs to run upstream's forward, with a warning."""
+    for (device, launch), users in sorted(reached.items(), key=lambda item: str(item[0])):
+        served = [(attention, name) for attention, name in users.items() if _arithmetic_refusal(attention) is None]
+        if not served:
+            continue
+        stage = _kernel_mismatch(*served[0], device, launch)
+        if stage is None:
+            continue
+        reason = f"the fused head-norm kernels' {stage} differs from upstream's on {device} at {launch}"
+        logger.warning(
+            "Gemma4TextAttention runs upstream's forward on the %d layers reaching this kernel form: %s. Training "
+            "proceeds bit for bit with upstream on them, without the fused kernels' speed.",
+            len(served),
+            reason,
+        )
+        for attention, _name in served:
+            setattr(attention, _MISMATCH_ATTR, reason)
 
 
 def warm_gemma4_attention_kernels(model: nn.Module) -> None:
     """Compile the fused head-norm kernels each CUDA attention of ``model`` runs, forward and backward, with and without
-    the norm weight's gradient, so neither a step nor a later freeze compiles one. Rank-local, no collective."""
-    launches = set()
+    the norm weight's gradient, so neither a step nor a later freeze compiles one; then hold each form to upstream's
+    bits (another GPU's code generation may contract a multiply-add otherwise). Rank-local, no collective: the verdict
+    depends on the GPU model, the build and the seeded probe alone, and a rank whose verdict differed would still take
+    the same collectives."""
+    reached: dict[tuple[torch.device, HeadNormLaunch], dict[nn.Module, str]] = {}
     for module in model.modules():
         if isinstance(module, gemma4_modeling.Gemma4TextAttention) and module.q_proj.weight.device.type == "cuda":
-            device = module.q_proj.weight.device
-            launches |= {(device, launch) for launch in _kernel_launches(module) if launch.dtype != torch.float64}
-    for device, launch in sorted(launches, key=str):
+            for name, launch in _named_kernel_launches(module):
+                if launch.dtype != torch.float64:
+                    reached.setdefault((module.q_proj.weight.device, launch), {}).setdefault(module, name)
+    for device, launch in sorted(reached, key=str):
         warm_head_norm_rotary_kernels(device, launch)
+    _route_mismatches_upstream(reached)
 
 
 def apply_gemma4_patches() -> None:

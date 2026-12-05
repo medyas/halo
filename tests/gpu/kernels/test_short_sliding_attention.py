@@ -1,9 +1,11 @@
 #!/usr/bin/env python
-"""Sliding layers over no more keys than their window, which attend plain causally: transformers passes them no mask,
-and ``sdpa_flex_sliding`` runs them on FA3 where it imports, else compiled FlexAttention, within mem-efficient SDPA's
+"""Sliding layers over no more keys than their window, which attend plain causally: under
+``HALO_SHORT_SLIDING_ATTENTION`` (off by default, where they keep transformers' mask and SDPA) they get no mask, and
+``sdpa_flex_sliding`` runs them on FA3 where it imports, else compiled FlexAttention, within mem-efficient SDPA's
 error at Gemma 4's sliding shape, with nothing compiled after the warm-up.
 """
 
+import os
 from contextlib import nullcontext
 from unittest.mock import patch
 
@@ -27,6 +29,8 @@ HEADS, KV_HEADS, DIM, WINDOW = 16, 8, 256, 1024
 # The tiny model's window: past one 128-token tile, so FlexAttention takes a row of its length.
 TINY_WINDOW = 256
 SLIDING_LAYERS = 5
+# The short sliding route is opt-in: it changes the bf16 arithmetic.
+OPTED_IN = {"HALO_SHORT_SLIDING_ATTENTION": "1"}
 
 
 def _route_counts():
@@ -76,6 +80,7 @@ def test_the_flash_build_is_found_on_hopper():
     assert (found is not None) == is_hopper_gpu(), found
 
 
+@patch.dict(os.environ, OPTED_IN)
 def test_matches_fp64_within_mem_efficient_sdpa_error():
     """Output and input gradients against fp64 at one key short of the window and at the window, batch 1 and 4,
     each within 1.5x mem-efficient SDPA's own error, on every route this GPU has."""
@@ -131,6 +136,7 @@ def _tiny_gemma4() -> Gemma4ForCausalLM:
     return Gemma4ForCausalLM(config).cuda().to(torch.bfloat16)
 
 
+@patch.dict(os.environ, OPTED_IN)
 def test_a_row_as_long_as_the_window_builds_no_sliding_mask():
     """At the window every sliding layer gets no mask and runs the route this GPU has, batch 1 and 4, with the
     collator's all-ones mask or none; one token longer, each gets its window's mask and runs masked FlexAttention."""
@@ -164,6 +170,7 @@ def test_a_row_as_long_as_the_window_builds_no_sliding_mask():
                 log(f"  {case}: {counts}")
 
 
+@patch.dict(os.environ, OPTED_IN)
 def test_no_compile_after_the_warm_up():
     """The warm-up's masked graphs serve FlexAttention's short rows, lengths, batches and grad modes included, and FA3
     takes them after its own warm-up load: Dynamo raises on any recompile."""
@@ -187,6 +194,29 @@ def test_no_compile_after_the_warm_up():
     assert counters["stats"]["unique_graphs"] == warmed, f"{counters['stats']['unique_graphs'] - warmed} new graphs"
 
 
+@patch.dict(os.environ, {"HALO_SHORT_SLIDING_ATTENTION": "0"})
+def test_the_default_keeps_the_sliding_mask_and_sdpa():
+    """Off the opt-in, a row as long as the window reaches every sliding layer with transformers' mask and runs it on
+    neither FA3 nor FlexAttention: the base's dense-mask SDPA call."""
+    model = _tiny_gemma4()
+    warm_flex_sliding_kernels(model, dtype=torch.bfloat16)
+    real = ALL_ATTENTION_FUNCTIONS[sdpa_flex_sliding.SDPA_FLEX_SLIDING]
+    sliding_masks = []
+
+    def spy(module, query, key, value, attention_mask, *args, **kwargs):
+        if kwargs.get("sliding_window") is not None:
+            sliding_masks.append(attention_mask)
+        return real(module, query, key, value, attention_mask, *args, **kwargs)
+
+    registry = patch.dict(ALL_ATTENTION_FUNCTIONS._global_mapping, {sdpa_flex_sliding.SDPA_FLEX_SLIDING: spy})
+    ids = torch.randint(3, 256, (2, TINY_WINDOW), device="cuda")
+    counts, spies = _route_counts()
+    with registry, spies[0], spies[1]:
+        model(input_ids=ids, labels=ids, use_cache=False).loss.backward()
+    assert len(sliding_masks) == SLIDING_LAYERS and all(m is not None for m in sliding_masks), sliding_masks
+    assert counts == {"flash": 0, "flex": 0}, counts
+
+
 @gpu_test_main(exact_world_size=1, prefix="short_sliding")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -200,6 +230,9 @@ def run(ctx) -> dict:
         test_a_row_as_long_as_the_window_builds_no_sliding_mask,
     )
     record_check(checks, "no_compile_after_the_warm_up", test_no_compile_after_the_warm_up)
+    record_check(
+        checks, "the_default_keeps_the_sliding_mask_and_sdpa", test_the_default_keeps_the_sliding_mask_and_sdpa
+    )
     return {"checks": checks}
 
 
