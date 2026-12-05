@@ -65,15 +65,15 @@ def _rounded(x, dtype: tl.constexpr):
 @triton.jit
 def _torch_row_sum(a, b, BLOCK_T: tl.constexpr, ROW_WARPS: tl.constexpr):
     """``sum(a * b)`` over each row of a ``[BLOCK_T, 128 * ROW_WARPS]`` tile in torch's RMSNorm order: each thread
-    chains fused multiply-adds over its 4 consecutive elements, a shuffle-down tree sums each warp's 32 lanes, and the
-    warps pair up, ``(w0 + w2) + (w1 + w3)``. Every 2-wide sum below is one addition."""
+    chains fused multiply-adds over its 4 consecutive elements from a ``+0.0`` accumulator, a shuffle-down tree sums
+    each warp's 32 lanes, and the warps pair up, ``(w0 + w2) + (w1 + w3)``. Every 2-wide sum below is one addition."""
     a_even, a_odd = tl.split(tl.reshape(a, (BLOCK_T, ROW_WARPS * 32, 2, 2)))
     b_even, b_odd = tl.split(tl.reshape(b, (BLOCK_T, ROW_WARPS * 32, 2, 2)))
     a0, a2 = tl.split(a_even)
     a1, a3 = tl.split(a_odd)
     b0, b2 = tl.split(b_even)
     b1, b3 = tl.split(b_odd)
-    acc = a0 * b0
+    acc = tl.fma(a0, b0, tl.zeros_like(a0))
     acc = tl.fma(a1, b1, acc)
     acc = tl.fma(a2, b2, acc)
     acc = tl.fma(a3, b3, acc)
@@ -92,8 +92,9 @@ def _torch_norm_input_grad(dy, gamma, x, rstd, BLOCK_T: tl.constexpr, HEAD_DIM: 
     """torch's RMSNorm input gradient, ``(N * w * dy - x * rstd * sum(dy * w * x * rstd)) * rstd / N``, in its operation
     order and fused multiply-adds; ``gamma`` is ``1.0`` for a weightless norm."""
     stats = _torch_row_sum((dy * gamma) * x, tl.broadcast_to(rstd, (BLOCK_T, HEAD_DIM)), BLOCK_T, ROW_WARPS)[:, None]
-    # nvcc contracts torch's first product into the subtraction: fma(N * w, dy, -(x * rstd * stats)).
-    grad = tl.fma(HEAD_DIM * gamma, dy, -((x * rstd) * stats))
+    # nvcc contracts torch's first product into the subtraction: fma(N * w, dy, -(x * rstd * stats)). A multiply
+    # negates: Triton's unary minus is 0 - x, which turns -0.0 positive on a row of zero gradient or zero input.
+    grad = tl.fma(HEAD_DIM * gamma, dy, ((x * rstd) * stats) * -1.0)
     return grad * ((1.0 / HEAD_DIM) * rstd)
 
 
@@ -158,9 +159,10 @@ def _backward_kernel(
     HEAD_DIM: tl.constexpr, ROW_WARPS: tl.constexpr, BLOCK_T: tl.constexpr, HEAD_GROUP: tl.constexpr,
     HAS_WEIGHT: tl.constexpr, ROTATE: tl.constexpr, EMIT_VALUES: tl.constexpr, WEIGHT_GRAD: tl.constexpr,
 ):  # fmt: skip
-    # Autograd rounds g * cos and rotate_half^T(g * sin) to the norm's dtype and sums them there; two norms of one
-    # projection (keys and values) each round their input gradient before the sum. WEIGHT_GRAD writes the norm's
-    # output gradient and rstd for torch's weight-gradient kernel.
+    # Autograd rounds g * cos and rotate_half^T(g * sin) to the norm's dtype and sums them there, with the +0.0 its
+    # slice backward fills the other half with, which turns a -0.0 sum positive; two norms of one projection (keys
+    # and values) each round their input gradient before the sum. WEIGHT_GRAD writes the norm's output gradient and
+    # rstd for torch's weight-gradient kernel.
     batch = tl.program_id(2).to(tl.int64)
     s = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     cols = tl.arange(0, HEAD_DIM)[None, :]
@@ -187,7 +189,7 @@ def _backward_kernel(
         if ROTATE:
             dn_partner = tl.load(grad_ptr + grad_rows + partner, mask=mask, other=0.0).to(tl.float32)
             dn = _rounded(
-                _rounded(dn * c, norm_dtype) + sign * _rounded(dn_partner * sn_partner, norm_dtype), norm_dtype
+                _rounded(dn * c, norm_dtype) + sign * _rounded(dn_partner * sn_partner, norm_dtype) + 0.0, norm_dtype
             )
         if WEIGHT_GRAD:
             tl.store(normed_grad_ptr + x_rows + cols, dn.to(norm_dtype), mask=mask)

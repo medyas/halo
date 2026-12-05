@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """Gemma 4's load-time warm-ups against the steps that follow them: a tiny MoE Gemma 4 at the release head widths
-and vocabulary, on Halo's Liger norms, the fused head-norm and sandwich kernels, matmul global attention with the
-fused score softmax, FlexAttention's sliding graphs and the softcapped head, warmed as the post-load finalization
-warms it, then trained at lengths, batches, paddings and supervised counts across every kernel form: no Triton
-binary is built and no graph is traced after the warm-up."""
+and vocabulary, on Halo's Liger norms, the fused head-norm, sandwich and router-scale kernels, matmul global attention
+with the fused score softmax, FlexAttention's sliding graphs and the softcapped head, warmed as the post-load
+finalization warms it, then trained at lengths, batches, paddings and supervised counts across every kernel form: no
+Triton binary is built and no graph is traced after the warm-up."""
 
 import sys
 import time
@@ -14,7 +14,14 @@ from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 from triton.runtime.autotuner import Autotuner, Heuristics
 from triton.runtime.jit import JITFunction
 
-from halo.kernels import head_norm_rotary, sandwich_norms, score_softmax, softcapped_cross_entropy
+from halo.kernels import (
+    head_norm_rotary,
+    index_gather,
+    rms_norm_weight_grad,
+    sandwich_norms,
+    score_softmax,
+    softcapped_cross_entropy,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger.cross_entropy import bind_softcapped_head, patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
@@ -46,8 +53,12 @@ STEPS = (
 _WARMED = (
     head_norm_rotary._forward_kernel,
     head_norm_rotary._backward_kernel,
+    index_gather._index_backward_kernel,
+    rms_norm_weight_grad._weight_grad_kernel,
     sandwich_norms._attention_residual_forward_kernel,
     sandwich_norms._feed_forward_residual_backward_kernel,
+    sandwich_norms._router_input_forward_kernel,
+    sandwich_norms._router_input_backward_kernel,
     score_softmax._softmax_forward_kernel,
     score_softmax._softmax_backward_kernel,
     softcapped_cross_entropy._softcapped_ce_forward_kernel,

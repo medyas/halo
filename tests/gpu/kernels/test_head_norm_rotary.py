@@ -20,6 +20,7 @@ from halo.kernels.head_norm_rotary import (
     key_value_rms_norm_rotary,
     warm_head_norm_rotary_kernels,
 )
+from halo.kernels.raw_bits import same_bits
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
 from halo.models.families import gemma4
@@ -110,6 +111,11 @@ class _Case:
             (1e-3 * torch.randn(batch, heads, seq, self.head_dim, device="cuda", generator=generator)).to(out_dtype),
             (1e-3 * torch.randn(batch, heads, seq, self.head_dim, device="cuda", generator=generator)).to(dtype),
         ]
+        if distribution == "zero_rows":
+            # Tokens of zero input, and tokens whose gradient is all -0.0 or +0.0 as a padded token's is.
+            self.x[:, 2::5] = 0.0
+            for cotangent in self.cotangents:
+                cotangent[:, :, ::4], cotangent[:, :, 1::4] = -0.0, 0.0
 
     @property
     def weight(self) -> torch.Tensor | None:
@@ -152,13 +158,17 @@ def _mismatches(case: _Case) -> list[str]:
     for stage, a, b in zip(stages, got, want, strict=True):
         if (a.dtype, a.shape) != (b.dtype, b.shape):
             findings.append(f"{stage}: {a.dtype} {tuple(a.shape)} against {b.dtype} {tuple(b.shape)}")
-        elif not torch.equal(a, b):
-            differ = a != b
+        elif not same_bits(a, b):
+            differ = _bits(a) != _bits(b)
             findings.append(
                 f"{stage}: {int(differ.sum())} of {a.numel()} differ, largest by "
                 f"{(a.double() - b.double()).abs().max().item():.3e}"
             )
     return findings
+
+
+def _bits(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.view(torch.int16 if tensor.element_size() == 2 else torch.int32)
 
 
 def _check(cases) -> None:
@@ -186,6 +196,16 @@ def test_every_dtype_pair_is_upstreams_bit_for_bit():
         for dtypes in DTYPES[1:]
         for geometry in GEOMETRIES
         for batch, seq in ((1, 33), (2, 1000))
+    )
+
+
+def test_zero_rows_keep_torchs_signed_zeros():
+    """Tokens of zero input and of -0.0 or +0.0 gradient give torch's signed zeros, which value equality cannot tell
+    apart, at every geometry and dtype pair."""
+    _check(
+        (f"{geometry[0]} 2x77 {dtypes}", _Case(geometry, 2, 77, dtypes=dtypes, distribution="zero_rows"))
+        for dtypes in DTYPES
+        for geometry in GEOMETRIES
     )
 
 
@@ -337,7 +357,7 @@ def _counting_kernel_calls():
 
 def _assert_identical(got: list[torch.Tensor], want: list[torch.Tensor]) -> None:
     assert len(got) == len(want), (len(got), len(want))
-    differing = [i for i, (a, b) in enumerate(zip(got, want, strict=True)) if not torch.equal(a, b)]
+    differing = [i for i, (a, b) in enumerate(zip(got, want, strict=True)) if not same_bits(a, b)]
     assert not differing, f"{len(differing)} of {len(want)} tensors differ (index 0 is the loss): {differing[:10]}"
 
 
@@ -431,6 +451,7 @@ def run(ctx) -> dict:
     )
     record_check(checks, "bf16_is_upstreams_bit_for_bit", test_bf16_is_upstreams_bit_for_bit)
     record_check(checks, "every_dtype_pair_is_upstreams_bit_for_bit", test_every_dtype_pair_is_upstreams_bit_for_bit)
+    record_check(checks, "zero_rows_keep_torchs_signed_zeros", test_zero_rows_keep_torchs_signed_zeros)
     record_check(
         checks,
         "outputs_are_head_major_and_take_strided_cotangents",
