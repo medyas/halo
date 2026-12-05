@@ -13,6 +13,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.rms_norm_weight_grad import rms_norm_weight_grad, warm_rms_norm_weight_grad
+
 # Elements of one head-row tile a program holds per load; sets the tokens a program takes per step.
 _TILE_ELEMENTS = 1024
 _NUM_WARPS = 4
@@ -21,9 +23,6 @@ _HEAD_GROUP = 2
 # torch's RMSNorm kernels reduce a row over up to four warps of 32 threads, each holding 4 consecutive elements.
 _WARP_ELEMENTS = 128
 _ROW_WARPS = (1, 2, 4)
-# A row count for each tile shape and grid alignment torch's weight-gradient kernel picks: it switches at 64, 128 and
-# 256 rows, splits the rows past 65,536 and aligns its grid to its tile, each a kernel of its own to load at warm-up.
-_WEIGHT_GRAD_WARM_ROWS = (8, 9, 64, 65, 128, 129, 256, 257, 65792, 65793)
 
 _SIZES = (
     "heads",
@@ -217,24 +216,6 @@ def _last_dim_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
-def _torch_weight_grad(
-    normed_grad: torch.Tensor, x: torch.Tensor, rstd: torch.Tensor, weight: torch.Tensor, head_dim: int
-) -> torch.Tensor:
-    """torch's fused RMSNorm weight gradient of the norm's output gradient, in the dtype Gemma's casting gives it: the
-    projection's where the weight shares it, else fp32 over upcast copies, then the weight's."""
-    compute = x.dtype if weight.dtype == x.dtype else torch.float32
-    rows = (-1, head_dim)
-    _, grad = torch.ops.aten._fused_rms_norm_backward(
-        normed_grad.view(rows).to(compute),
-        x.view(rows).to(compute),
-        [head_dim],
-        rstd.view(-1, 1),
-        weight.to(compute),
-        [False, True],
-    )
-    return grad.to(weight.dtype)
-
-
 class _HeadNormRotary(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, cos, sin, head_dim: int, eps: float, values_eps: float | None):
@@ -295,7 +276,7 @@ class _HeadNormRotary(torch.autograd.Function):
             HAS_WEIGHT=weight is not None, ROTATE=cos is not None, EMIT_VALUES=emit_values, WEIGHT_GRAD=weight_grad,
             num_warps=_NUM_WARPS, enable_fp_fusion=False,
         )  # fmt: skip
-        dweight = _torch_weight_grad(normed_grad, x, rstd, weight, ctx.head_dim) if weight_grad else None
+        dweight = rms_norm_weight_grad(normed_grad, x, rstd, weight, ctx.head_dim) if weight_grad else None
         return dx if ctx.needs_input_grad[0] else None, dweight, None, None, None, None, None
 
 
@@ -348,7 +329,4 @@ def warm_head_norm_rotary_kernels(device: torch.device, launch: HeadNormLaunch) 
         inputs = (x, weight) if weight_grad else (x,)
         torch.autograd.grad(outputs, inputs, [torch.ones_like(o) for o in outputs])
     if launch.weight_dtype is not None:
-        weight = torch.zeros(head_dim, device=device, dtype=launch.weight_dtype)
-        for rows in _WEIGHT_GRAD_WARM_ROWS:
-            x = torch.zeros(rows, head_dim, device=device, dtype=launch.dtype)
-            _torch_weight_grad(x, x, torch.ones(rows, device=device), weight, head_dim)
+        warm_rms_norm_weight_grad(device, launch.dtype, launch.weight_dtype, head_dim)

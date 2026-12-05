@@ -1,7 +1,7 @@
-"""Gemma 4's text attention with its per-head q/k/v RMSNorms and rotary on the fused kernels: each projection is read once
-and written head-major, bit for bit what upstream computes over torch's fused RMSNorm. An input off CUDA or in fp64, a
-norm off torch's fused RMSNorm, a norm weight its own FSDP2 unit leaves sharded, or a kernel form the load-time self-check
-finds off upstream's bits runs upstream's own forward; ``HALO_GEMMA4_HEAD_NORM_ROTARY=0`` leaves upstream's class."""
+"""Gemma 4's text attention (per-head q/k/v RMSNorms and rotary) and its MoE decoder layer's sandwich norms and residual
+adds on fused kernels, bit for bit what upstream computes over torch's fused RMSNorm. An input off CUDA or in fp64, a norm
+off torch's fused RMSNorm, a weight left sharded, or a form the load-time self-check finds off upstream's bits runs
+upstream's own forward; ``HALO_GEMMA4_HEAD_NORM_ROTARY=0`` and ``HALO_GEMMA4_SANDWICH_NORMS=0`` leave upstream's."""
 
 import functools
 import logging
@@ -18,6 +18,12 @@ from halo.kernels.head_norm_rotary import (
     key_value_rms_norm_rotary,
     warm_head_norm_rotary_kernels,
 )
+from halo.kernels.sandwich_norms import (
+    attention_residual_norms,
+    feed_forward_residual_norms,
+    is_vectorizable,
+    warm_sandwich_norm_kernels,
+)
 from halo.log import warn_once
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -26,8 +32,9 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# The forward transformers ships, before apply_gemma4_patches replaces it.
+# The forwards transformers ships, before apply_gemma4_patches replaces them.
 UPSTREAM_ATTENTION_FORWARD = gemma4_modeling.Gemma4TextAttention.forward
+UPSTREAM_DECODER_FORWARD = gemma4_modeling.Gemma4TextDecoderLayer.forward
 
 _UPSTREAM_PARAMETERS = (
     "self",
@@ -41,6 +48,28 @@ _UPSTREAM_PARAMETERS = (
 _PATCHED_ATTR = "_halo_head_norm_rotary"
 # Set on an attention layer whose kernel forms the self-check found off upstream's bits: the reason it runs upstream's.
 _MISMATCH_ATTR = "_halo_head_norm_rotary_mismatch"
+
+_UPSTREAM_DECODER_PARAMETERS = (
+    "self",
+    "hidden_states",
+    "per_layer_input",
+    "shared_kv_states",
+    "position_embeddings",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "kwargs",
+)
+_SANDWICH_PATCHED_ATTR = "_halo_sandwich_norms"
+# Set on a decoder layer whose sandwich-norm form the self-check found off upstream's bits.
+_SANDWICH_MISMATCH_ATTR = "_halo_sandwich_norms_mismatch"
+# The decoder layer's norms the two sandwich kernels take, in their argument order.
+_ATTENTION_NORMS = ("post_attention_layernorm", "pre_feedforward_layernorm", "pre_feedforward_layernorm_2")
+_FEED_FORWARD_NORMS = ("post_feedforward_layernorm_1", "post_feedforward_layernorm_2", "post_feedforward_layernorm")
+_UNVECTORIZED = (
+    "Gemma4TextDecoderLayer runs upstream's ops past a branch output torch's fused RMSNorm reads with its unvectorized "
+    "kernel, whose arithmetic the sandwich kernels do not reproduce: misaligned activations"
+)
 
 _refusals_logged: set[str] = set()
 
@@ -269,10 +298,217 @@ def warm_gemma4_attention_kernels(model: nn.Module) -> None:
     _route_mismatches_upstream(reached)
 
 
-def apply_gemma4_patches() -> None:
-    """Idempotent."""
-    if not env_flag("HALO_GEMMA4_HEAD_NORM_ROTARY", True):
-        return
+def _sandwich_arithmetic_refusal(layer: nn.Module) -> str | None:
+    """Why the sandwich kernels' layout or arithmetic is not ``layer``'s, or ``None``."""
+    if not layer.enable_moe_block or layer.hidden_size_per_layer_input:
+        return "the layer is dense or takes per-layer inputs, a layout the sandwich kernels do not cover"
+    for name in _ATTENTION_NORMS + _FEED_FORWARD_NORMS:
+        norm = getattr(layer, name)
+        if getattr(norm, "native_rms_casting_mode", None) != "gemma" or not norm.with_scale:
+            return (
+                f"{name} runs {type(norm).__name__}'s own arithmetic, not torch's fused RMSNorm in Gemma's casting with "
+                "a weight (use_liger_kernel), which the sandwich kernels reproduce bit for bit"
+            )
+    return None
+
+
+def _sandwich_refusal(layer: nn.Module, hidden_states: torch.Tensor) -> str | None:
+    """Why the sandwich kernels cannot stand in for ``layer``'s norms and residual adds on ``hidden_states`` bit for
+    bit, or ``None``."""
+    refusal = getattr(layer, _SANDWICH_MISMATCH_ATTR, None) or _sandwich_arithmetic_refusal(layer)
+    if refusal is not None:
+        return refusal
+    if torch.is_autocast_enabled(hidden_states.device.type):
+        return "autocast is on, under which upstream's norms and adds mix dtypes the sandwich kernels do not"
+    for name in _ATTENTION_NORMS + _FEED_FORWARD_NORMS:
+        weight = getattr(layer, name).weight
+        # By exact type: a DTensor shard is a subclass, and FSDP2 leaves one outside its unit's forward.
+        if type(weight) is not nn.Parameter:
+            return f"{name}.weight is a {type(weight).__name__}, not a plain Parameter"
+        if weight.shape != (layer.hidden_size,) or (weight.device, weight.dtype) != (
+            hidden_states.device,
+            hidden_states.dtype,
+        ):
+            return (
+                f"{name}.weight is {weight.dtype} [{', '.join(map(str, weight.shape))}] on {weight.device}, not the "
+                f"hidden states' {hidden_states.dtype} [{layer.hidden_size}] on {hidden_states.device}"
+            )
+    scalar = layer.layer_scalar
+    if scalar.numel() != 1 or scalar.device != hidden_states.device or scalar.requires_grad:
+        return "layer_scalar is not one element on the hidden states' device without a gradient"
+    return None
+
+
+def _norm_weights(norms: tuple[nn.Module, ...]) -> tuple[torch.Tensor, ...]:
+    return tuple(norm.weight for norm in norms)
+
+
+def _norm_eps(norms: tuple[nn.Module, ...]) -> tuple[float, ...]:
+    return tuple(norm.eps for norm in norms)
+
+
+def _upstream_feed_forward_residual(
+    norms: tuple[Callable, ...], layer_scalar: torch.Tensor, dense, experts, residual
+) -> torch.Tensor:
+    """Upstream's ops from the feed-forward branches to the layer's output, over ``norms`` (dense post, expert post,
+    outer post)."""
+    hidden_states = norms[0](dense) + norms[1](experts)
+    hidden_states = residual + norms[2](hidden_states)
+    hidden_states *= layer_scalar
+    return hidden_states
+
+
+def _upstream_after_attention(layer: nn.Module, attention, residual) -> torch.Tensor:
+    """Upstream's ops from the attention output to the layer's output, the router's view made where upstream makes it,
+    so autograd sums the residual's gradient in upstream's order."""
+    residual = residual + layer.post_attention_layernorm(attention)
+    dense = layer.mlp(layer.pre_feedforward_layernorm(residual))
+    flat = residual.reshape(-1, residual.shape[-1])
+    _, top_k_weights, top_k_index = layer.router(flat)
+    experts = layer.experts(layer.pre_feedforward_layernorm_2(flat), top_k_index, top_k_weights)
+    norms = tuple(getattr(layer, name) for name in _FEED_FORWARD_NORMS)
+    return _upstream_feed_forward_residual(norms, layer.layer_scalar, dense, experts.reshape(residual.shape), residual)
+
+
+def _sandwich_decoder_forward(
+    self,
+    hidden_states,
+    per_layer_input=None,
+    shared_kv_states=None,
+    position_embeddings=None,
+    attention_mask=None,
+    position_ids=None,
+    cache=None,
+    **kwargs,
+):
+    """``Gemma4TextDecoderLayer.forward`` (transformers ~5.24) of a MoE layer without per-layer inputs, its sandwich
+    norms and residual adds on the fused kernels; every submodule still runs through its own call."""
+    residual = hidden_states
+    hidden_states = self.input_layernorm(hidden_states)
+    hidden_states, _ = self.self_attn(
+        hidden_states=hidden_states,
+        position_embeddings=position_embeddings,
+        attention_mask=attention_mask,
+        shared_kv_states=shared_kv_states,
+        position_ids=position_ids,
+        cache=cache,
+        **kwargs,
+    )
+    if not is_vectorizable(hidden_states):
+        warn_once(logger, _refusals_logged, "attention", "%s", _UNVECTORIZED)
+        return _upstream_after_attention(self, hidden_states, residual)
+    attention_norms = tuple(getattr(self, name) for name in _ATTENTION_NORMS)
+    residual, router_input, hidden_states, experts_input = attention_residual_norms(
+        hidden_states, residual, _norm_weights(attention_norms), _norm_eps(attention_norms)
+    )
+    dense = self.mlp(hidden_states)
+    _, top_k_weights, top_k_index = self.router(router_input)
+    experts = self.experts(experts_input, top_k_index, top_k_weights).reshape(residual.shape)
+    feed_forward_norms = tuple(getattr(self, name) for name in _FEED_FORWARD_NORMS)
+    if not (is_vectorizable(dense) and is_vectorizable(experts)):
+        warn_once(logger, _refusals_logged, "feed_forward", "%s", _UNVECTORIZED)
+        return _upstream_feed_forward_residual(feed_forward_norms, self.layer_scalar, dense, experts, residual)
+    return feed_forward_residual_norms(
+        dense, experts, residual, _norm_weights(feed_forward_norms), _norm_eps(feed_forward_norms), self.layer_scalar
+    )
+
+
+def _sandwich_mismatch(layer: nn.Module, device: torch.device, dtype: torch.dtype) -> str | None:
+    """The first stage (attention side or feed-forward side: output, input gradient, weight gradient) where the sandwich
+    kernels differ from upstream's ops over ``layer``'s norms on a seeded probe in ``dtype``, or ``None``. Leaves nothing
+    behind."""
+    generator = torch.Generator().manual_seed(0)
+    width = layer.hidden_size
+
+    def probe(*shape: int, scale: float = 1.0) -> torch.Tensor:
+        return (scale * torch.randn(*shape, generator=generator)).to(device=device, dtype=dtype)
+
+    def leaves(count: int) -> list[torch.Tensor]:
+        # Three tokens past one, 37 rows: off every tile, past torch's smallest weight-gradient row switch.
+        return [probe(1, 37, width, scale=3.0).requires_grad_() for _ in range(count)]
+
+    def weights() -> list[torch.Tensor]:
+        return [(1 + probe(width, scale=0.1)).requires_grad_() for _ in range(3)]
+
+    def compare(side: str, fused, stock, inputs, cotangents) -> str | None:
+        # The last three inputs are the norm weights.
+        got = (*fused, *torch.autograd.grad(fused, inputs, cotangents))
+        want = (*stock, *torch.autograd.grad(stock, inputs, cotangents))
+        count, weights_at = len(fused), len(fused) + len(inputs) - 3
+        stages = (("output", 0, count), ("input gradient", count, weights_at), ("weight gradient", weights_at, None))
+        for stage, start, stop in stages:
+            if not all(torch.equal(a, b) for a, b in zip(got[start:stop], want[start:stop], strict=True)):
+                return f"{side} {stage}"
+        return None
+
+    attention, residual = leaves(2)
+    attention_weights = weights()
+    attention_norms = tuple(getattr(layer, name) for name in _ATTENTION_NORMS)
+    post, pre, experts_norm = (_stock_norm(n, w) for n, w in zip(attention_norms, attention_weights, strict=True))
+    fused = attention_residual_norms(attention, residual, tuple(attention_weights), _norm_eps(attention_norms))
+    # Upstream's order: the pre-feed-forward norm before the router's view, the residual's own gradient first.
+    hidden = residual + post(attention)
+    pre_out = pre(hidden)
+    flat = hidden.reshape(-1, width)
+    stock = (hidden, flat, pre_out, experts_norm(flat))
+    cotangents = [probe(*out.shape, scale=1e-3) for out in fused]
+    stage = compare("attention side", fused, stock, [attention, residual, *attention_weights], cotangents)
+    if stage is not None:
+        return stage
+    dense, experts, residual = leaves(3)
+    feed_forward_weights = weights()
+    feed_forward_norms = tuple(getattr(layer, name) for name in _FEED_FORWARD_NORMS)
+    norms = tuple(_stock_norm(n, w) for n, w in zip(feed_forward_norms, feed_forward_weights, strict=True))
+    scalar = probe(1, scale=0.5)
+    eps = _norm_eps(feed_forward_norms)
+    fused = (feed_forward_residual_norms(dense, experts, residual, tuple(feed_forward_weights), eps, scalar),)
+    stock = (_upstream_feed_forward_residual(norms, scalar, dense, experts, residual),)
+    inputs = [dense, experts, residual, *feed_forward_weights]
+    return compare("feed-forward side", fused, stock, inputs, [probe(1, 37, width, scale=1e-3)])
+
+
+def _sandwich_forms(model: nn.Module) -> dict[tuple[torch.device, torch.dtype, int], list[nn.Module]]:
+    """Each ``(device, compute dtype, width)`` the sandwich kernels run at on ``model``'s CUDA MoE decoder layers, to
+    the layers reaching it."""
+    forms: dict[tuple[torch.device, torch.dtype, int], list[nn.Module]] = {}
+    for module in model.modules():
+        if not isinstance(module, gemma4_modeling.Gemma4TextDecoderLayer) or _sandwich_arithmetic_refusal(module):
+            continue
+        weight = module.post_attention_layernorm.weight
+        if weight.device.type == "cuda":
+            for dtype in _compute_dtypes(weight.dtype):
+                forms.setdefault((weight.device, dtype, module.hidden_size), []).append(module)
+    return forms
+
+
+def _route_sandwich_mismatches_upstream(forms: dict[tuple[torch.device, torch.dtype, int], list[nn.Module]]) -> None:
+    """Probe each form once on its first layer and mark every layer of a form that differs to run upstream's forward,
+    with a warning."""
+    for (device, dtype, width), layers in sorted(forms.items(), key=lambda item: str(item[0])):
+        stage = _sandwich_mismatch(layers[0], device, dtype)
+        if stage is None:
+            continue
+        reason = f"the sandwich kernels' {stage} differs from upstream's on {device} in {dtype} at width {width}"
+        logger.warning(
+            "Gemma4TextDecoderLayer runs upstream's forward on the %d layers of this form: %s. Training proceeds bit "
+            "for bit with upstream on them, without the fused kernels' speed.",
+            len(layers),
+            reason,
+        )
+        for layer in layers:
+            setattr(layer, _SANDWICH_MISMATCH_ATTR, reason)
+
+
+def warm_gemma4_sandwich_norm_kernels(model: nn.Module) -> None:
+    """Compile the sandwich kernels each CUDA MoE decoder layer of ``model`` runs, at every compute dtype of its norm
+    weights, then hold each form to upstream's bits. Rank-local, no collective, as the head-norm self-check."""
+    forms = _sandwich_forms(model)
+    for device, dtype, width in sorted(forms, key=str):
+        warm_sandwich_norm_kernels(device, dtype, width)
+    _route_sandwich_mismatches_upstream(forms)
+
+
+def _install_head_norm_rotary() -> None:
     attention = gemma4_modeling.Gemma4TextAttention
     stock = attention.forward
     if getattr(stock, _PATCHED_ATTR, False):
@@ -297,3 +533,38 @@ def apply_gemma4_patches() -> None:
     register_kernel_warmup(warm_gemma4_attention_kernels)
     if is_global_main_process():
         logger.info("Patched Gemma4TextAttention.forward onto the fused head-norm rotary kernels")
+
+
+def _install_sandwich_norms() -> None:
+    decoder = gemma4_modeling.Gemma4TextDecoderLayer
+    stock = decoder.forward
+    if getattr(stock, _SANDWICH_PATCHED_ATTR, False):
+        return
+    verify_upstream_parameters(stock, _UPSTREAM_DECODER_PARAMETERS, "_sandwich_decoder_forward")
+
+    @functools.wraps(stock)
+    @takes_legacy_cache_names
+    def forward(self, hidden_states, *args, **kwargs):
+        if not hidden_states.is_cuda or hidden_states.dtype == torch.float64:
+            return stock(self, hidden_states, *args, **kwargs)
+        refusal = _sandwich_refusal(self, hidden_states)
+        if refusal is not None:
+            warn_once(
+                logger, _refusals_logged, refusal, "Gemma4TextDecoderLayer runs upstream's forward where %s", refusal
+            )
+            return stock(self, hidden_states, *args, **kwargs)
+        return _sandwich_decoder_forward(self, hidden_states, *args, **kwargs)
+
+    setattr(forward, _SANDWICH_PATCHED_ATTR, True)
+    patch_layer_forward(decoder, forward)
+    register_kernel_warmup(warm_gemma4_sandwich_norm_kernels)
+    if is_global_main_process():
+        logger.info("Patched Gemma4TextDecoderLayer.forward onto the fused sandwich-norm kernels")
+
+
+def apply_gemma4_patches() -> None:
+    """Idempotent."""
+    if env_flag("HALO_GEMMA4_HEAD_NORM_ROTARY", True):
+        _install_head_norm_rotary()
+    if env_flag("HALO_GEMMA4_SANDWICH_NORMS", True):
+        _install_sandwich_norms()

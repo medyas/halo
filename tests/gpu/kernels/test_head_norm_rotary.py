@@ -198,13 +198,13 @@ def test_the_norm_matches_torchs_fused_rms_norm_and_its_rstd():
     got = head_rms_norm_rotary(case.x, case.head_dim, EPS, case.weight)
     assert torch.equal(got.transpose(1, 2).reshape(rows.shape), expected)
     seen = {}
-    real = hnr._torch_weight_grad
+    real = hnr.rms_norm_weight_grad
 
     def recorded(normed_grad, x, rstd_buffer, weight, head_dim):
         seen["rstd"] = rstd_buffer.clone()
         return real(normed_grad, x, rstd_buffer, weight, head_dim)
 
-    with patch.object(hnr, "_torch_weight_grad", recorded):
+    with patch.object(hnr, "rms_norm_weight_grad", recorded):
         case.results("fused")
     assert torch.equal(seen["rstd"].view(-1), rstd.view(-1)), int((seen["rstd"].view(-1) != rstd.view(-1)).sum())
 

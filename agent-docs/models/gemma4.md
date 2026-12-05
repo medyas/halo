@@ -49,6 +49,20 @@ The replacement keeps upstream's KV-shared, cache and `store_full_length_kv` bra
 
 `tests/gpu/kernels/test_head_norm_rotary.py` holds outputs and input gradients to `torch.equal` with upstream's modules over Halo's Liger norm, and the weight gradient with torch's fused backward, and checks that the self-check passes every form at head widths 256 and 512. On one H200 at 4,096 tokens, batch 1, the q/k/v chain's forward and backward take about 0.69 ms per layer against 1.3 to 1.6 ms unfused; torch's weight-gradient kernel is most of the backward.
 
+## Fused sandwich norms
+
+A MoE decoder layer wraps each branch in RMSNorms at the hidden width (2,816 on 26B-A4B): after attention a post norm and the residual add, then a pre norm for the dense MLP and another for the experts over the same sum; after the feed-forward a post norm on each branch, their sum, an outer post norm, the residual add and the layer scalar. Upstream runs those as ten norm and elementwise kernels forward, each reading and writing a `[tokens, 2816]` tensor.
+
+`apply_gemma4_patches` also replaces `Gemma4TextDecoderLayer.forward` through `patch_layer_forward` with a copy that hands each side to one Triton kernel per direction (`halo/kernels/sandwich_norms.py`); the attention, dense MLP, router and experts still run through their own calls, so their hooks fire:
+
+- The attention side reads the attention output and the residual once and writes the new residual, the router's `[rows, width]` view of it, and both pre norms' outputs. The feed-forward side reads both branch outputs and the residual and writes the layer's output.
+- Each norm reproduces torch 2.11's vectorized fused RMSNorm in Gemma's casting at this width: 128 threads per row, four elements per load, each thread's fused multiply-add chain, the warp shuffle tree, an IEEE division by the width and `rsqrt`, then `weight * (rstd * x)` with one rounding. Each add and the scalar product round where upstream's ops do.
+- The backward recomputes the norms from the saved inputs and writes each input gradient as torch's vectorized backward does, nvcc's contraction included. The residual's gradient is summed in autograd's order: the residual add's, then the router view's (its own gradient plus the expert pre norm's), then the pre norm's, each rounded. The post-attention norm's input gradient and every weight gradient come from torch's own fused RMSNorm backward (`halo/kernels/rms_norm_weight_grad.py`, which the head-norm kernels share).
+
+Only a layer the kernels match exactly takes them: a MoE layer without per-layer inputs, every sandwich norm on Halo's Liger norm with a weight, every weight a plain full `[hidden]` Parameter in the hidden states' dtype and device, a layer scalar without a gradient, and no autocast. Anything else runs upstream's forward, with one warning per cause. Under FSDP2 a norm weight is a DTensor outside its unit's forward; the per-layer units the decoder wrap builds hold plain weights inside it. An activation torch's norm would read unvectorized (misaligned) runs upstream's ops from that point. The warm-up compiles both kernels at each compute dtype the layers reach and runs a seeded probe against upstream's ops over the layer's own norms, as the head-norm check does; a form that differs sends its layers to upstream's forward with a warning naming the side and stage. A changed upstream signature raises at load. `HALO_GEMMA4_SANDWICH_NORMS=0` leaves upstream's forward ([Configuration Reference](../reference/configuration-reference.md#environment-variables)).
+
+`tests/gpu/kernels/test_sandwich_norms.py` holds a release-width layer's output, input gradient and every parameter gradient to `torch.equal` with upstream's at 1k x1, 4k x1 and 1k x4, in fp32 and with frozen norms, and checks that a wrong kernel argument fails both the layer comparison and the probe. On one H200 the replaced ops take 0.34 ms of GPU time per layer, forward and backward, against 0.52 ms unfused at 4,096 tokens, batch 1 or 4 by 1,024: about 5 ms per step over 30 layers.
+
 ## Why TP and CP aren't supported
 
 Gemma 4 attention uses two patterns that need bespoke wrappers:

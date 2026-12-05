@@ -91,6 +91,8 @@ the default.
   - `HALO_GATED_RESIDUAL_KERNELS=0`: the gated residuals of Qwen3.8-Flash-Next.
   - `HALO_GEMMA4_HEAD_NORM_ROTARY=0`: the q/k/v norms and rotary of Gemma 4's
     attention.
+  - `HALO_GEMMA4_SANDWICH_NORMS=0`: the norms and residual adds around the
+    attention and feed-forward of Gemma 4's MoE layers.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
     run of such a model on more than one GPU needs it too.
