@@ -1,10 +1,12 @@
 #!/usr/bin/env python
-"""Tiled causal matmul attention, which ``sdpa_flex_sliding`` runs a mem-efficient-only global call without a mask on
-under ``HALO_TILED_GLOBAL_ATTENTION`` (off by default, where such a call keeps matmul attention): its output and input gradients against fp64 at Gemma 4's global shape within mem-efficient SDPA's error, across tile
-plans, the calls it takes and refuses, no kernel compile after the warm-up, and a peak no higher than the path it
-replaces at the largest batch of each length.
+"""Tiled causal matmul attention, which ``sdpa_flex_sliding`` runs a causal mem-efficient-only global call on past
+matmul attention's budget (``HALO_TILED_GLOBAL_ATTENTION=0`` keeps mem-efficient SDPA there): its output and input
+gradients against fp64 at Gemma 4's global shape within mem-efficient SDPA's error, across tile plans, the budget
+deciding the route, the calls it takes and refuses, no kernel compile after the warm-up, and a peak no higher than
+mem-efficient SDPA's at the largest batch of each length past the budget.
 """
 
+import functools
 import os
 from unittest.mock import patch
 
@@ -26,14 +28,19 @@ from tests.common.rank_log import log
 HEADS, KV_HEADS, DIM = 16, 2, 512
 # (length, batch): one tile; a short last tile; 1,024-row tiles; 512-row tiles, batch 2.
 ACCURACY_CASES = ((256, 1), (1100, 1), (2048, 1), (4096, 2))
-# 16k tokens of batch per length up to 8,192 tokens, batch 1 past it.
-MEMORY_CASES = ((1024, 16), (2048, 8), (4096, 4), (8192, 2), (16384, 1), (32768, 1))
+# 16k tokens of batch per length up to 8,192 tokens, batch 1 past it; each past the matmul budget.
+MEMORY_CASES = ((2048, 8), (4096, 4), (8192, 2), (16384, 1), (32768, 1))
 # Gemma 4 26B-A4B's global layers, whose saved tensors a step without gradient checkpointing holds together.
 GLOBAL_LAYERS = 5
 # A peak above the replaced path's by more than this fraction fails.
 PEAK_GROWTH = 0.15
-# The tiled route is opt-in: it changes the bf16 arithmetic.
-OPTED_IN = {"HALO_TILED_GLOBAL_ATTENTION": "1"}
+# (length, batch) pairs either side of the 2 GiB budget at Gemma 4's global heads, lengths the fused softmax takes
+# (multiples of 4 past 1,024 keys).
+BUDGET_EDGES = (((4728, 1), (4732, 1)), ((3344, 2), (3348, 2)))
+SWITCH = "HALO_TILED_GLOBAL_ATTENTION"
+# Calls per global route (``_routes``) of one call on each path.
+MATMUL_ROUTE = {"tiled": 0, "matmul": 1, "fused softmax": 1}
+TILED_ROUTE = {"tiled": 1, "matmul": 0, "fused softmax": 0}
 
 
 def _rms_normed(*shape, generator, dtype=torch.bfloat16) -> torch.Tensor:
@@ -69,10 +76,84 @@ def _flex_call(q, k, v, mask=None, **kwargs):
     )[0]
 
 
-@patch.dict(os.environ, OPTED_IN)
+def _switch_unset(test):
+    """The tiled switch at its default, whatever the launching shell exported."""
+
+    @functools.wraps(test)
+    def run(*args, **kwargs):
+        with patch.dict(os.environ):
+            os.environ.pop(SWITCH, None)
+            return test(*args, **kwargs)
+
+    return run
+
+
+def _past_budget():
+    """Every call past matmul attention's budget, so short rows reach the tiled route."""
+    return patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0)
+
+
+def _routes(call) -> dict[str, int]:
+    """How many calls each global route took while ``call`` ran."""
+    counts = {"tiled": 0, "matmul": 0, "fused softmax": 0}
+
+    def counting(route, function):
+        def counted(*args, **kwargs):
+            counts[route] += 1
+            return function(*args, **kwargs)
+
+        return counted
+
+    with (
+        patch.object(
+            causal_matmul._CausalMatmulAttention,
+            "apply",
+            counting("tiled", causal_matmul._CausalMatmulAttention.apply),
+        ),
+        patch.object(
+            sdpa_flex_sliding,
+            "_matmul_global_attention",
+            counting("matmul", sdpa_flex_sliding._matmul_global_attention),
+        ),
+        patch.object(
+            sdpa_flex_sliding._FusedScoreSoftmax,
+            "apply",
+            counting("fused softmax", sdpa_flex_sliding._FusedScoreSoftmax.apply),
+        ),
+    ):
+        call()
+    return counts
+
+
+@_switch_unset
+def test_the_budget_decides_the_route():
+    """By default a causal global call within matmul attention's budget runs base's matmul path on the fused softmax,
+    and one past it the tiled path, at Gemma 4's global heads either side of the budget at batch 1 and 2. The edge is
+    inclusive: a call whose saved scores equal the budget stays on matmul attention, one byte less sends it tiled."""
+    for under, over in BUDGET_EDGES:
+        for (seq, batch), route in ((under, MATMUL_ROUTE), (over, TILED_ROUTE)):
+            q, k, v, _ = _inputs(seq, batch, seed=seq)
+            within = route is MATMUL_ROUTE
+            assert (batch * HEADS * seq * seq * 6 <= 2 * 2**30) == within, f"premise: {seq} x{batch}"
+            assert sdpa_flex_sliding._is_within_matmul_budget(q, k) == within, f"{seq} x{batch}"
+            with torch.no_grad():
+                taken = _routes(lambda q=q, k=k, v=v: _flex_call(q, k, v))
+            assert taken == route, f"{seq} x{batch}: {taken}"
+            del q, k, v
+            torch.cuda.empty_cache()
+    q, k, v, _ = _inputs(300, 2, seed=7)
+    saved = 2 * HEADS * 300 * 300 * sdpa_flex_sliding._SAVED_BYTES_PER_SCORE
+    for budget, route in ((saved, MATMUL_ROUTE), (saved - 1, TILED_ROUTE)):
+        with torch.no_grad(), patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", budget):
+            taken = _routes(lambda: _flex_call(q, k, v))
+        assert taken == route, f"budget {budget}: {taken}"
+
+
+@_switch_unset
+@_past_budget()
 def test_matches_fp64_within_mem_efficient_sdpa_error():
     """Output and input gradients against fp64, each within 1.5x mem-efficient SDPA's own error, the bound the matmul
-    path it replaces holds, at every tile plan."""
+    path within the budget holds, at every tile plan."""
     group = HEADS // KV_HEADS
     for seq, batch in ACCURACY_CASES:
         q, k, v, grad = _inputs(seq, batch, seed=seq)
@@ -127,12 +208,13 @@ def test_frozen_inputs_and_no_grad_change_nothing():
         assert torch.equal(causal_matmul_attention(q, k, v, 1.0), full[0]), "no_grad"
 
 
-@patch.dict(os.environ, OPTED_IN)
+@_switch_unset
+@_past_budget()
 def test_dispatch_takes_only_causal_square_calls():
-    """The mem-efficient-only global calls attending causally take the tiled path: no mask, or one exactly causal per
-    row. A padded or packed mask, an explicit non-causal call, a query count other than the key count and fp64 keep
-    matmul attention, and a head flash runs keeps SDPA until the flash backend is off. Under autocast the inputs reach
-    the kernel in its dtype."""
+    """Past the budget, the mem-efficient-only global calls attending causally take the tiled path: no mask, or one
+    exactly causal per row. A padded or packed mask, an explicit non-causal call, a query count other than the key
+    count and fp64 keep base's paths, and a head flash runs keeps SDPA until the flash backend is off. Under autocast
+    the inputs reach the kernel in its dtype."""
     calls, dtypes = [], []
     real = causal_matmul._CausalMatmulAttention.apply
 
@@ -155,7 +237,8 @@ def test_dispatch_takes_only_causal_square_calls():
         _flex_call(q, k, v, packed)
         _flex_call(q, k, v, is_causal=False)
         _flex_call(q[:, :, :40], k, v)
-        _flex_call(*(t.detach().double() for t in (q, k, v)))
+        with sdpa_kernel([SDPBackend.MATH]):  # past the budget fp64 reaches SDPA, whose mem-efficient pin refuses it
+            _flex_call(*(t.detach().double() for t in (q, k, v)))
         assert calls == [1, 1], "a padded or packed mask, is_causal=False, 40 queries over 300 keys or fp64 ran tiled"
         with torch.autocast("cuda", dtype=torch.bfloat16):
             _flex_call(*(t.detach().float() for t in (q, k, v)))
@@ -192,26 +275,30 @@ def _gemma4_config(layer_types: list[str]) -> Gemma4TextConfig:
     )
 
 
-@patch.dict(os.environ, OPTED_IN)
-def test_every_global_layer_runs_tiled_at_batch_above_one():
+@_switch_unset
+def test_every_global_layer_takes_the_budgeted_route_at_batch_above_one():
     """Gemma 4 26B-A4B's layer pattern (five sliding layers to one global, five global): rows of exactly the batch's
-    length, with the collator's all-ones mask or none, run every global layer on the tiled path at batch 2 and 4. A
-    mask reaching those layers would leave them on the replaced paths silently."""
+    length, with the collator's all-ones mask or none, run every global layer on matmul attention and the fused
+    softmax within the budget and on the tiled path past it (budget patched to 0), at batch 2 and 4. A mask reaching
+    those layers would leave them on the other paths silently."""
     patch_sdpa_for_wide_heads()
     config = _gemma4_config((["sliding_attention"] * 5 + ["full_attention"]) * GLOBAL_LAYERS)
     config._attn_implementation = register_flex_sliding_attention()
     torch.manual_seed(0)
     model = Gemma4ForCausalLM(config).cuda().to(torch.bfloat16)
-    calls = []
-    counted = _counting(causal_matmul._CausalMatmulAttention.apply, calls)
     for batch in (2, 4):
         ids = torch.randint(3, 256, (batch, 300), device="cuda")
         for mask in (torch.ones_like(ids), None):
-            calls.clear()
-            with patch.object(causal_matmul._CausalMatmulAttention, "apply", counted):
+            label = f"batch {batch}, {'all-ones mask' if mask is not None else 'no mask'}"
+
+            def step(ids=ids, mask=mask):
                 model(input_ids=ids, attention_mask=mask, labels=ids, use_cache=False).loss.backward()
-            label = "all-ones mask" if mask is not None else "no mask"
-            assert len(calls) == GLOBAL_LAYERS, f"batch {batch}, {label}: {len(calls)} tiled calls, want 5"
+
+            within = _routes(step)
+            assert within == {k: GLOBAL_LAYERS * n for k, n in MATMUL_ROUTE.items()}, f"{label}: {within}"
+            with _past_budget():
+                past = _routes(step)
+            assert past == {k: GLOBAL_LAYERS * n for k, n in TILED_ROUTE.items()}, f"{label} past the budget: {past}"
 
 
 def test_unsupported_inputs_are_refused():
@@ -260,9 +347,10 @@ def test_no_compile_after_the_warm_up():
     assert _compiled_binaries() == warmed, f"{_compiled_binaries() - warmed} binaries compiled after the warm-up"
 
 
-@patch.dict(os.environ, OPTED_IN)
+@_switch_unset
 def test_the_model_warm_up_compiles_the_tiled_kernels():
-    """``warm_flex_sliding_kernels``, which every load runs, warms them for a model with a 512-wide global layer."""
+    """``warm_flex_sliding_kernels``, which every load runs, warms them by default for a model with a 512-wide global
+    layer."""
     config = _gemma4_config(["full_attention"])
     config._attn_implementation = register_flex_sliding_attention()
     _clear_kernel_caches()
@@ -270,20 +358,20 @@ def test_the_model_warm_up_compiles_the_tiled_kernels():
     assert _compiled_binaries() == 4, _compiled_binaries()
 
 
-@patch.dict(os.environ, {"HALO_TILED_GLOBAL_ATTENTION": "0"})
-def test_the_default_keeps_causal_calls_on_matmul_attention():
-    """Off the opt-in, a causal global call within the budget runs the base's matmul attention, output and gradients
-    bitwise, and the model warm-up compiles no tiled kernel."""
-    calls = []
-    q, k, v, grad = _inputs(300, 2, seed=6)
-    with patch.object(
-        causal_matmul._CausalMatmulAttention, "apply", _counting(causal_matmul._CausalMatmulAttention.apply, calls)
-    ):
-        got = _grads(_flex_call(q, k, v), grad, (q, k, v))
-    want = _grads(sdpa_flex_sliding._matmul_global_attention(q, k, v, None, 1.0, True), grad, (q, k, v))
-    assert calls == [], "the default ran the tiled path"
-    for name, g, w in zip(("output", "query grad", "key grad", "value grad"), got, want, strict=True):
-        assert torch.equal(g, w), name
+@patch.dict(os.environ, {SWITCH: "0"})
+def test_the_off_switch_keeps_base_paths():
+    """Switched off, a causal global call within the budget runs matmul attention and one past it base's mem-efficient
+    SDPA, output bitwise, and the model warm-up compiles no tiled kernel."""
+    q, k, v, _ = _inputs(300, 2, seed=6)
+    with torch.no_grad():
+        assert _routes(lambda: _flex_call(q, k, v)) == MATMUL_ROUTE, "within the budget"
+        with _past_budget():
+            taken = _routes(lambda: _flex_call(q, k, v))
+            got = _flex_call(q, k, v)
+        assert taken == {"tiled": 0, "matmul": 0, "fused softmax": 0}, f"past the budget: {taken}"
+        module = causal_attention(HEADS, KV_HEADS, DIM)
+        want = sdpa_flex_sliding.ALL_ATTENTION_FUNCTIONS["sdpa"](module, q, k, v, None, scaling=1.0)[0]
+    assert torch.equal(got, want), "past the budget the call is not base's SDPA call"
     config = _gemma4_config(["full_attention"])
     config._attn_implementation = register_flex_sliding_attention()
     _clear_kernel_caches()
@@ -300,24 +388,19 @@ def _peak_gib(step) -> float:
     return torch.cuda.max_memory_allocated() / 2**30
 
 
-@patch.dict(os.environ, OPTED_IN)
+@_switch_unset
 def test_peak_is_no_higher_than_the_replaced_path():
-    """At the largest batch of each length, a step over Gemma 4 26B-A4B's five global layers (every forward, then the
-    backward, as without gradient checkpointing) peaks within PEAK_GROWTH of the path the calls took before: matmul
-    attention within its budget, mem-efficient SDPA past it. Inputs included; one layer's peak is logged beside it."""
+    """At the largest batch of each length past the budget, a step over Gemma 4 26B-A4B's five global layers (every
+    forward, then the backward, as without gradient checkpointing) peaks within PEAK_GROWTH of mem-efficient SDPA's,
+    the path base takes there. Inputs included; one layer's peak is logged beside it."""
     patch_sdpa_for_wide_heads()
     module = causal_attention(HEADS, KV_HEADS, DIM)
     for seq, batch in MEMORY_CASES:
         layers = [_inputs(seq, batch, seed=5 + layer)[:3] for layer in range(GLOBAL_LAYERS)]
         grad = _inputs(seq, batch, seed=4)[3]
-        within_budget = (
-            batch * HEADS * seq * seq * sdpa_flex_sliding._SAVED_BYTES_PER_SCORE
-            <= sdpa_flex_sliding.MATMUL_GLOBAL_BUDGET_BYTES
-        )
+        assert not sdpa_flex_sliding._is_within_matmul_budget(*layers[0][:2]), f"premise: {seq} x{batch}"
 
         def replaced(q, k, v):
-            if within_budget:
-                return sdpa_flex_sliding._matmul_global_attention(q, k, v, None, 1.0, True)
             return sdpa_flex_sliding.ALL_ATTENTION_FUNCTIONS["sdpa"](module, q, k, v, None, scaling=1.0)[0]
 
         def step(attend, count):
@@ -333,14 +416,15 @@ def test_peak_is_no_higher_than_the_replaced_path():
             for name, attend in (("tiled", _flex_call), ("replaced", replaced))
             for count in (1, GLOBAL_LAYERS)
         }
-        path = "matmul" if within_budget else "mem-efficient SDPA"
         log(
-            f"  {seq} x{batch} peak GiB, tiled / {path}: one layer {peaks['tiled', 1]:.2f} / "
+            f"  {seq} x{batch} peak GiB, tiled / mem-efficient SDPA: one layer {peaks['tiled', 1]:.2f} / "
             f"{peaks['replaced', 1]:.2f}, {GLOBAL_LAYERS} layers {peaks['tiled', GLOBAL_LAYERS]:.2f} / "
             f"{peaks['replaced', GLOBAL_LAYERS]:.2f}"
         )
         after, before = peaks["tiled", GLOBAL_LAYERS], peaks["replaced", GLOBAL_LAYERS]
-        assert after <= (1 + PEAK_GROWTH) * before, f"{seq} x{batch}: {after:.2f} GiB against {before:.2f} on {path}"
+        assert after <= (1 + PEAK_GROWTH) * before, (
+            f"{seq} x{batch}: {after:.2f} GiB against {before:.2f} on mem-efficient SDPA"
+        )
 
 
 @gpu_test_main(exact_world_size=1, prefix="causal_matmul")
@@ -350,10 +434,11 @@ def run(ctx) -> dict:
         checks, "matches_fp64_within_mem_efficient_sdpa_error", test_matches_fp64_within_mem_efficient_sdpa_error
     )
     record_check(checks, "frozen_inputs_and_no_grad_change_nothing", test_frozen_inputs_and_no_grad_change_nothing)
+    record_check(checks, "the_budget_decides_the_route", test_the_budget_decides_the_route)
     record_check(
         checks,
-        "every_global_layer_runs_tiled_at_batch_above_one",
-        test_every_global_layer_runs_tiled_at_batch_above_one,
+        "every_global_layer_takes_the_budgeted_route_at_batch_above_one",
+        test_every_global_layer_takes_the_budgeted_route_at_batch_above_one,
     )
     record_check(
         checks,
@@ -366,11 +451,7 @@ def run(ctx) -> dict:
         checks, "the_model_warm_up_compiles_the_tiled_kernels", test_the_model_warm_up_compiles_the_tiled_kernels
     )
     record_check(checks, "peak_is_no_higher_than_the_replaced_path", test_peak_is_no_higher_than_the_replaced_path)
-    record_check(
-        checks,
-        "the_default_keeps_causal_calls_on_matmul_attention",
-        test_the_default_keeps_causal_calls_on_matmul_attention,
-    )
+    record_check(checks, "the_off_switch_keeps_base_paths", test_the_off_switch_keeps_base_paths)
     return {"checks": checks}
 
 

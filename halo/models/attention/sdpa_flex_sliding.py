@@ -1,7 +1,7 @@
 """The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention, wide-head global layers on matmul
-attention or, on packed rows past its budget, mem-efficient attention per document; the rest on ``sdpa``. Opt-in
-routes that change the bf16 arithmetic: sliding layers no longer than their window on FA3 or FlexAttention, and
-causal wide-head global layers on tiled causal matmul attention."""
+attention within its budget and past it on tiled causal matmul attention, or on packed rows mem-efficient attention per
+document; the rest on ``sdpa``. Opt-in, off the bf16 arithmetic: sliding layers no longer than their window on FA3 or
+FlexAttention."""
 
 from __future__ import annotations
 
@@ -49,7 +49,8 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 
 # Saved for backward per score: the fp32 softmax output and the 16-bit weights.
 _SAVED_BYTES_PER_SCORE = 6
-# 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient attention.
+# 16 heads at 4,096 tokens per row; past it a causal global layer moves to tiled causal matmul attention, any other
+# to mem-efficient attention.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
@@ -410,6 +411,11 @@ def _attends_causally(
     return documents is not None and documents[0].numel() == query.shape[0] + 1
 
 
+def _is_within_matmul_budget(query: torch.Tensor, key: torch.Tensor) -> bool:
+    """Whether matmul attention's saved scores fit ``MATMUL_GLOBAL_BUDGET_BYTES``."""
+    return query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
+
+
 def _uses_mem_efficient_sdpa_only(head_dim: int) -> bool:
     """Whether SDPA would run a causal call at this head width on its mem-efficient kernel alone."""
     return head_dim > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled()
@@ -563,10 +569,9 @@ def flex_sliding_attention(
     is_causal: bool | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Mem-efficient-only global calls within the budget on matmul attention, masked causal calls on FlexAttention,
-    wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``. Opted in, causal
-    mem-efficient-only global calls take tiled causal matmul attention and unmasked short sliding calls FA3 or
-    FlexAttention."""
+    """Mem-efficient-only global calls within the budget on matmul attention, causal ones past it on tiled causal
+    matmul attention, masked causal calls on FlexAttention, wide-head ones past the budget on mem-efficient attention
+    per document, the rest on ``sdpa``. Opted in, unmasked short sliding calls take FA3 or FlexAttention."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -584,7 +589,15 @@ def flex_sliding_attention(
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
     causal = module.is_causal if is_causal is None else is_causal
-    if uses_tiled_global_attention() and mem_efficient_only and _attends_causally(query, key, attention_mask, causal):
+    within_budget = mem_efficient_only and _is_within_matmul_budget(query, key)
+    # Only where base leaves matmul attention for mem-efficient SDPA, which tiled beats 5-7x per layer; within the
+    # budget the fused matmul path is as fast and keeps base's bits.
+    if (
+        uses_tiled_global_attention()
+        and mem_efficient_only
+        and not within_budget
+        and _attends_causally(query, key, attention_mask, causal)
+    ):
         cast = to_autocast_dtype(query, key, value)
         if supports_causal_matmul(*cast, scale):
             return causal_matmul_attention(*cast, scale), None
@@ -596,10 +609,7 @@ def flex_sliding_attention(
         out = _short_sliding_attention(module, query, key, value, scaling, scale)
         if out is not None:
             return out, None
-    if (
-        mem_efficient_only
-        and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
-    ):
+    if within_budget:
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)
@@ -639,7 +649,8 @@ def register_flex_sliding_attention() -> str:
         logger.info(
             f"Registered attention '{SDPA_FLEX_SLIDING}': masked causal layers (sliding windows, packed "
             "documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on matmul "
-            "attention or, on packed rows past its budget, per-document mem-efficient attention, the rest on SDPA; "
+            "attention or, past its budget, tiled causal attention (packed rows: per-document mem-efficient "
+            "attention), the rest on SDPA; "
             f"tiled global attention {'on' if uses_tiled_global_attention() else 'off'}, short sliding attention "
             f"{'on' if uses_short_sliding_attention() else 'off'}."
         )
@@ -651,8 +662,9 @@ def flex_sliding_enabled() -> bool:
 
 
 def uses_tiled_global_attention() -> bool:
-    """Opt-in: tiled causal matmul attention on causal wide-head global calls, off base's matmul arithmetic."""
-    return env_flag("HALO_TILED_GLOBAL_ATTENTION", False)
+    """Default on: causal wide-head global calls past matmul attention's budget run tiled causal matmul attention
+    instead of mem-efficient SDPA, off its bf16 arithmetic."""
+    return env_flag("HALO_TILED_GLOBAL_ATTENTION", True)
 
 
 def uses_short_sliding_attention() -> bool:
@@ -713,7 +725,8 @@ def _find_cuda_device(device: torch.device | None) -> torch.device | None:
 
 
 def _warm_global_layer_kernels(model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device) -> None:
-    """The tiled causal matmul kernels, where a global call SDPA runs on mem-efficient alone reaches them."""
+    """The tiled causal matmul kernels, where a global call SDPA runs on mem-efficient alone reaches them past the
+    matmul budget."""
     if any(
         call.window is None and call.head_dim == call.v_head_dim and _uses_mem_efficient_sdpa_only(call.head_dim)
         for call in attention_calls(model)
