@@ -1,6 +1,6 @@
 """A sliding layer over no more keys than its window attends plain causally. ``sdpa_flex_sliding``'s mask function
-passes such a row no mask by default, where transformers keeps one from ``kv_length == window`` on, and keeps
-transformers' mask with ``HALO_SHORT_SLIDING_ATTENTION=0``."""
+keeps transformers' mask by default and, under ``HALO_SHORT_SLIDING_ATTENTION``, passes such a row no mask, where
+transformers keeps one from ``kv_length == window`` on."""
 
 import pytest
 import torch
@@ -55,9 +55,9 @@ def test_transformers_keeps_the_mask_from_the_window_on():
     assert built[WINDOW] is not None and built[WINDOW + 1] is not None
 
 
-def test_the_registered_mask_is_stock_when_switched_off(monkeypatch):
-    """Switched off, every row gets exactly transformers' mask, the base's dense-mask call at the window."""
-    monkeypatch.setenv("HALO_SHORT_SLIDING_ATTENTION", "0")
+def test_the_registered_mask_is_stock_by_default(monkeypatch):
+    """Off the opt-in, every row gets exactly transformers' mask, the base's dense-mask call at the window."""
+    monkeypatch.delenv("HALO_SHORT_SLIDING_ATTENTION", raising=False)
     function = sliding_window_causal_mask_function(WINDOW)
     for length in LENGTHS:
         common = {"batch_size": 2, "q_length": length, "kv_length": length, "mask_function": function}
@@ -68,13 +68,8 @@ def test_the_registered_mask_is_stock_when_switched_off(monkeypatch):
         assert (ours is None) == (length < WINDOW), length
 
 
-@pytest.mark.parametrize("switch", [None, "1"])
-def test_the_registered_mask_drops_a_window_no_longer_than_the_row(monkeypatch, switch):
-    """By default and switched on."""
-    if switch is None:
-        monkeypatch.delenv("HALO_SHORT_SLIDING_ATTENTION", raising=False)
-    else:
-        monkeypatch.setenv("HALO_SHORT_SLIDING_ATTENTION", switch)
+def test_the_registered_mask_drops_a_window_no_longer_than_the_row(monkeypatch):
+    monkeypatch.setenv("HALO_SHORT_SLIDING_ATTENTION", "1")
     function = sliding_window_causal_mask_function(WINDOW)
 
     def masks(length, **kwargs):
@@ -101,10 +96,10 @@ def test_the_registered_mask_drops_a_window_no_longer_than_the_row(monkeypatch, 
     assert torch.equal(kept, sdpa_mask(**common, q_offset=WINDOW - 8))
 
 
-@pytest.mark.parametrize("switched_on", [False, True])
-def test_a_gemma4_row_as_long_as_the_window_gets_a_sliding_mask_unless_switched_on(monkeypatch, switched_on):
+@pytest.mark.parametrize("opted_in", [False, True])
+def test_a_gemma4_row_as_long_as_the_window_gets_a_sliding_mask_unless_opted_in(monkeypatch, opted_in):
     """Through transformers' own mask builder, on the config ``sdpa_flex_sliding`` serves."""
-    monkeypatch.setenv("HALO_SHORT_SLIDING_ATTENTION", "1" if switched_on else "0")
+    monkeypatch.setenv("HALO_SHORT_SLIDING_ATTENTION", "1" if opted_in else "0")
     config = Gemma4TextConfig(**{**TINY_GEMMA4_WIDE_HEAD_CONFIG, "sliding_window": WINDOW})
     config._attn_implementation = register_flex_sliding_attention()
     for length in LENGTHS:
@@ -115,7 +110,7 @@ def test_a_gemma4_row_as_long_as_the_window_gets_a_sliding_mask_unless_switched_
                 attention_mask=torch.ones(batch, length, dtype=torch.long),
                 cache=None,
             )
-            assert (mask is None) == (length < WINDOW or (switched_on and length == WINDOW)), (length, batch)
+            assert (mask is None) == (length < WINDOW or (opted_in and length == WINDOW)), (length, batch)
 
 
 if __name__ == "__main__":
