@@ -9,7 +9,6 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from halo.distributed.expert_parallel.deepep.capacity import padded_wire_hidden
 from halo.distributed.expert_parallel.families import gpt_oss as gpt_oss_layer
 from halo.distributed.expert_parallel.moe_layer import compute
 from halo.distributed.expert_parallel.moe_layer.compute import _WARMUP_TOKENS
@@ -177,6 +176,7 @@ def test_the_kernels_do_not_specialize_on_the_dispatch_row_count(subtests):
         (fused_glu._glu_fwd_kernel, "n_rows"),
         (fused_glu._glu_bwd_kernel, "n_rows"),
         (moe_permute._gather_reduce_kernel, "n_src"),
+        (moe_permute._copy_rows_kernel, "n_rows"),
         (moe_route_sort._histogram_kernel, "n_rows"),
         (moe_route_sort._scan_kernel, "n_blocks"),
         (moe_route_sort._scan_kernel, "n_valid"),
@@ -256,42 +256,45 @@ def test_a_first_forward_under_inference_mode_warms_every_kernel(monkeypatch):
     assert [event[0] for event in layer.events] == ["dispatch", "compute", "combine"]
 
 
-def _gather_kernels(top_k: int, local_slots: int, padded: bool) -> set[tuple]:
-    rows = -(-local_slots // top_k)
-    width = padded_wire_hidden(HIDDEN) if padded else HIDDEN
-    tokens = torch.zeros(rows, width, dtype=torch.bfloat16)[:, :HIDDEN]
-    token_idx = torch.arange(local_slots) % rows
-    inv_map = torch.zeros(rows, top_k, dtype=torch.long)
+class _RowCopyPermute(moe_permute.MoEGatherPermute):
+    """The permute as it runs on CUDA, a Triton row copy that launches no ``index_select``."""
+
+    @staticmethod
+    def forward(ctx, tokens, sorted_token_idx, inv_map):
+        ctx.save_for_backward(inv_map)
+        return tokens[sorted_token_idx]
+
+
+def _gather_kernels(local_slots: int) -> set[tuple]:
     expert_ids = torch.arange(local_slots) % LOCAL_EXPERTS
     biases = [torch.zeros(LOCAL_EXPERTS, HIDDEN, dtype=dtype) for dtype in (torch.bfloat16, torch.float32)]
     with KernelLaunches() as launches:
-        moe_permute.MoEGatherPermute.apply(tokens, token_idx, inv_map)
         for bias in biases:
             moe_permute.MoEExpertBiasGather.apply(bias, expert_ids)
     return launches.kernels
 
 
-def _gathers_left_cold(top_k: int, padded: bool = True) -> set[tuple]:
+def _gathers_left_cold(monkeypatch, top_k: int) -> set[tuple]:
+    monkeypatch.setattr(moe_permute, "MoEGatherPermute", _RowCopyPermute)
     with KernelLaunches() as warm:
         moe_permute.warm_permute_kernels(_WARMUP_TOKENS, HIDDEN, top_k, torch.device("cpu"), torch.bfloat16)
     slots = range(1, 2 * INDEX_SELECT_SMALL_INDEX_ROWS + 2)
-    return set().union(*(_gather_kernels(top_k, local_slots, padded) for local_slots in slots)) - warm.kernels
+    return set().union(*(_gather_kernels(local_slots) for local_slots in slots)) - warm.kernels
 
 
-@pytest.mark.parametrize("padded", (True, False), ids=("dispatched", "without_a_dispatch_group"))
 @pytest.mark.parametrize("top_k", (1, 4, 8))
-def test_every_gather_of_the_grouped_compute_launches_a_kernel_the_warm_up_launched(top_k, padded):
-    """index_select reads an index of up to 16 rows with its own kernel, and a gather's index is as long as the
-    receive's local slots."""
-    assert _gathers_left_cold(top_k, padded) == set()
+def test_every_gather_of_the_grouped_compute_launches_a_kernel_the_warm_up_launched(monkeypatch, top_k):
+    """index_select reads an index of up to 16 rows with its own kernel, and the bias gather's index is as long as
+    the receive's local slots."""
+    assert _gathers_left_cold(monkeypatch, top_k) == set()
 
 
 @pytest.mark.parametrize("top_k", (1, 4))
 def test_the_gather_check_fails_its_negative_control(monkeypatch, top_k):
-    """At ``top_k`` 4 the permute reads 64 rows and leaves the small-index kernel cold; at 1 it reads 16 and leaves
-    the long-index one cold."""
+    """Off CUDA the unpermute's backward reads 16 x ``top_k`` rows through ``index_select``: at ``top_k`` 4 that leaves
+    the small-index kernel cold, at 1 the long-index one."""
     monkeypatch.setattr(moe_permute, "_warm_index_select", lambda *args: None)
-    cold = _gathers_left_cold(top_k)
+    cold = _gathers_left_cold(monkeypatch, top_k)
     path = "small, rank 2" if top_k > 1 else "gather"
     assert ("index_select", torch.bfloat16, torch.int64, path) in cold, cold
     assert any(kernel[1] == torch.float32 for kernel in cold), cold
