@@ -5,7 +5,8 @@ sits alongside a base trainer class (`SFTTrainer`, `Trainer`, `GRPOTrainer`) and
 parallelism-sensitive methods while delegating the rest. The spine itself holds construction
 (`_init_distributed_config`), the post-wrap orchestration (`_configure_distributed_modes`), the HF
 overrides (`training_step`, `prediction_step`, `log`, `create_optimizer`, `get_total_train_batch_size`,
-`_move_model_to_device`) and the reference-model hooks. Everything else sits in a module named for
+`_move_model_to_device`), the reference-model hooks and `_top_level_model`, the unwrapped model, memoized per
+`self.model` object until the wrap resets it with the other memos. Everything else sits in a module named for
 its concern:
 
 | Module | Owns |
