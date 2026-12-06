@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""Fused MoE permute/unpermute kernels match an fp64 ``index_add_`` reference, forward and backward.
+"""Fused MoE permute/unpermute kernels match an fp64 ``index_add_`` reference, forward and backward, and the permute's
+row copy matches ``index_select`` bit for bit.
 
 Kernels walk sentinel-padded ``inv_map`` instead of materializing ``[recv_N, top_k, H]``, so cases cover sentinel
 slots, token-less rows and empty dispatch.
@@ -8,7 +9,13 @@ slots, token-less rows and empty dispatch.
 import torch
 
 from halo.kernels import moe_permute
-from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
+from halo.kernels.moe_permute import (
+    MoEGatherPermute,
+    MoEWeightedUnpermute,
+    build_inv_map,
+    gather_reduce_rows,
+    warm_permute_kernels,
+)
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
 
@@ -18,6 +25,16 @@ DTYPE_TOLS = ((torch.float32, 1e-5), (torch.bfloat16, 2e-2))
 BF16_FLOOR_RATIO_MAX = 1.1
 # (tokens, top_k, hidden, fraction of the top_k slots that hold a row)
 ROUTINGS = ((517, 8, 2816, 0.5), (64, 4, 100, 1.0), (33, 8, 1025, 0.1))
+# (tokens, hidden, token row stride, sorted rows, dtype): Gemma 4 26B-A4B's receive at 4k tokens per rank, gpt-oss's
+# padded receive, a width off every vector, one row.
+ROW_COPIES = (
+    (8190, 2816, 2816, 42273, torch.bfloat16),
+    (517, 2880, 3072, 2000, torch.bfloat16),
+    (65, 100, 100, 130, torch.float32),
+    (3, 1025, 1040, 1, torch.bfloat16),
+)
+# A width whose row stride classes apart from its padded receive's (not a multiple of 16).
+UNALIGNED_HIDDEN = 360
 
 
 def _routing(n_tokens: int, top_k: int, n_sorted: int, generator: torch.Generator):
@@ -171,6 +188,55 @@ def test_one_compile_serves_every_row_count():
     assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm, "a row count compiled a new binary"
 
 
+def _bits(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.view(moe_permute._BIT_DTYPES[tensor.element_size()])
+
+
+def test_permute_copies_rows_bit_for_bit():
+    """Every bit pattern, NaN payloads and signed zeros included, at a receive's own row stride."""
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    for n_tokens, hidden, stride, n_sorted, dtype in ROW_COPIES:
+        size = torch.empty(0, dtype=dtype).element_size()
+        raw = torch.randint(0, 256, (n_tokens, stride * size), dtype=torch.uint8, device="cuda", generator=generator)
+        tokens = raw.view(dtype)[:, :hidden]
+        token_idx, inv_map = _routing(n_tokens, 8, n_sorted, generator)
+        got = MoEGatherPermute.apply(tokens, token_idx, inv_map)
+        want = tokens.index_select(0, token_idx)
+        assert got.dtype == want.dtype and torch.equal(_bits(got), _bits(want)), (n_tokens, hidden, stride, dtype)
+
+
+def _permute_binaries(warm) -> tuple[int, int]:
+    """The row copy's binaries after ``warm``, then after receives of every row-count class at the contiguous and the
+    padded row stride."""
+    kernel = moe_permute._copy_rows_kernel
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    kernel.device_caches.clear()
+    warm()
+    warmed = len(kernel.device_caches[torch.cuda.current_device()][0])
+    for n_tokens in (1, 3, 17, 24, 513):
+        token_idx, inv_map = _routing(n_tokens, 2, n_tokens * 2, generator)
+        for stride in (UNALIGNED_HIDDEN, 384, 3072):
+            tokens = torch.zeros(n_tokens, stride, device="cuda", dtype=torch.bfloat16)[:, :UNALIGNED_HIDDEN]
+            MoEGatherPermute.apply(tokens, token_idx, inv_map)
+    return warmed, len(kernel.device_caches[torch.cuda.current_device()][0])
+
+
+def test_the_warm_up_compiles_every_permute_binary_a_receive_runs():
+    """A binary compiled inside the dispatch-combine span stalls every peer."""
+    warmed, after = _permute_binaries(
+        lambda: warm_permute_kernels(16, UNALIGNED_HIDDEN, 2, torch.device("cuda"), torch.bfloat16)
+    )
+    assert after == warmed, f"receives compiled {after - warmed} permute binaries past the warm-up"
+
+
+def test_the_permute_binary_check_fails_with_a_contiguous_warm_up_only():
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    token_idx, inv_map = _routing(16, 2, 32, generator)
+    tokens = torch.zeros(16, UNALIGNED_HIDDEN, device="cuda", dtype=torch.bfloat16)
+    warmed, after = _permute_binaries(lambda: MoEGatherPermute.apply(tokens, token_idx, inv_map))
+    assert after > warmed, "a padded row stride compiled no binary of its own"
+
+
 @gpu_test_main(exact_world_size=1, prefix="moe_permute", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -196,6 +262,17 @@ def run(ctx) -> dict:
         checks,
         "one_backward_compile_serves_every_gradient_row_stride",
         test_one_backward_compile_serves_every_gradient_row_stride,
+    )
+    record_check(checks, "permute_copies_rows_bit_for_bit", test_permute_copies_rows_bit_for_bit)
+    record_check(
+        checks,
+        "the_warm_up_compiles_every_permute_binary_a_receive_runs",
+        test_the_warm_up_compiles_every_permute_binary_a_receive_runs,
+    )
+    record_check(
+        checks,
+        "the_permute_binary_check_fails_with_a_contiguous_warm_up_only",
+        test_the_permute_binary_check_fails_with_a_contiguous_warm_up_only,
     )
     return {"checks": checks}
 

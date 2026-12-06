@@ -12,10 +12,13 @@ from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
 
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
-_BLOCK_SLOTS = 1024
+_BLOCK_SLOTS = 512
 _LANE_BITS = (_BLOCK_SLOTS - 1).bit_length()
-# Elements of one scan tile, blocks x padded local experts.
-_SCAN_TILE = 2048
+# Warps of one histogram or placement program.
+_BLOCK_WARPS = 4
+# Elements of one scan tile, blocks x padded local experts, and the warps of the scan's one program.
+_SCAN_TILE = 8192
+_SCAN_WARPS = 4
 RECEIVE_COUNTS_DISAGREE = "DeepEP receive counts disagree with the received expert ids"
 # At ep_size 1 no dispatch pads, so an id outside the local range came from the routing itself.
 NONLOCAL_EXPERT_ID_MESSAGE = (
@@ -150,9 +153,18 @@ class _CountingSort(torch.autograd.Function):
         sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
         inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
+        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block, num_warps=_BLOCK_WARPS)
         _scan_kernel[(1,)](
-            hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
+            hist,
+            offs,
+            shift,
+            ok,
+            n_blocks,
+            num_local_experts,
+            n_valid,
+            E_PAD=e_pad,
+            CHUNK=max(1, _SCAN_TILE // e_pad),
+            num_warps=_SCAN_WARPS,
         )
         # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
         torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
@@ -170,6 +182,7 @@ class _CountingSort(torch.autograd.Function):
             n_valid,
             LANE_BITS=_LANE_BITS,
             **block,
+            num_warps=_BLOCK_WARPS,
         )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape

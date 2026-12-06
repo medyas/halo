@@ -1,5 +1,6 @@
 """Atomic-free token permute/unpermute and per-expert bias gather for grouped-GEMM MoE expert compute. Both directions
-reduce through ``inv_map`` in fp32 instead of the bf16 CAS-loop ``index_add_`` that serializes under high ``top_k``."""
+reduce through ``inv_map`` in fp32 instead of the bf16 CAS-loop ``index_add_`` that serializes under high ``top_k``; the
+permute's forward is a Triton row copy."""
 
 from __future__ import annotations
 
@@ -10,6 +11,12 @@ import triton.language as tl
 from halo.kernels.histogram import sync_free_bincount
 
 _BLOCK_H = 1024
+# Rows per program, columns per tile and warps of the permute's row copy.
+_COPY_ROWS = 1
+_COPY_BLOCK_H = 1024
+_COPY_WARPS = 4
+# The row copy moves each element as the integer of its width, so no float load or store touches the bits.
+_BIT_DTYPES = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
 
@@ -39,6 +46,23 @@ def _gather_reduce_kernel(
             vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
         acc += vals
     tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
+
+
+# ``n_rows`` (the sorted-row count) changes every step. ``src_stride`` stays specialized for the vector loads, and the
+# warm-up runs both of its classes.
+@triton.jit(do_not_specialize=["n_rows"])
+def _copy_rows_kernel(
+    src_ptr, index_ptr, out_ptr, n_rows, hidden, src_stride, ROWS: tl.constexpr, BLOCK_H: tl.constexpr
+):
+    # out[r] = src[index[r]] for this program's ROWS rows.
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    in_range = rows < n_rows
+    src_rows = tl.load(index_ptr + rows, mask=in_range, other=0).to(tl.int64)
+    for start in range(0, hidden, BLOCK_H):
+        cols = start + tl.arange(0, BLOCK_H)
+        mask = in_range[:, None] & (cols < hidden)[None, :]
+        vals = tl.load(src_ptr + src_rows[:, None] * src_stride + cols[None, :], mask=mask)
+        tl.store(out_ptr + rows[:, None] * hidden + cols[None, :], vals, mask=mask)
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
@@ -112,6 +136,32 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     return out
 
 
+def _copy_rows(src: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """``src.index_select(0, index)`` bit for bit, for a 2-D ``src`` read at its own row stride. ``index`` is not
+    bounds-checked: the routing sort, its one producer, writes only rows of the receive."""
+    if src.dim() != 2:
+        raise ValueError(f"the permute copies rows of a 2-D token matrix, got shape {tuple(src.shape)}")
+    if src.stride(-1) != 1:
+        src = src.contiguous()
+    n_rows, hidden = index.shape[0], src.shape[1]
+    out = torch.empty((n_rows, hidden), device=src.device, dtype=src.dtype)
+    if n_rows == 0:
+        return out
+    bits = _BIT_DTYPES[src.element_size()]
+    _copy_rows_kernel[(triton.cdiv(n_rows, _COPY_ROWS),)](
+        src.view(bits),
+        index.contiguous(),
+        out.view(bits),
+        n_rows,
+        hidden,
+        src.stride(0),
+        ROWS=_COPY_ROWS,
+        BLOCK_H=_COPY_BLOCK_H,
+        num_warps=_COPY_WARPS,
+    )
+    return out
+
+
 def padded_gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
     """The CPU path, and the eager baseline the kernel replaces."""
     if weight is not None:
@@ -133,6 +183,8 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
+        if tokens.is_cuda:
+            return _copy_rows(tokens, sorted_token_idx)
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
@@ -210,13 +262,17 @@ class MoEExpertBiasGather(torch.autograd.Function):
 
 def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch.device, dtype: torch.dtype) -> None:
     """Call with grad enabled. The operands are zeros, drawn from no generator, so a call inside a recompute region
-    leaves the RNG where the recompute expects it; the kernels compile on shape and dtype alone."""
+    leaves the RNG where the recompute expects it; the kernels compile on shape and dtype alone, and the permute's row
+    copy on the class of the token row stride too (a multiple of 16 or not): a dispatched receive is a view of a
+    transport buffer padded to a multiple of 16 columns, an undispatched one contiguous, so both run here."""
     sorted_token_idx = torch.arange(num_tokens, device=device).repeat_interleave(top_k)
     inv_map = build_inv_map(sorted_token_idx, num_tokens, top_k)
     n_sorted = sorted_token_idx.numel()
     tokens = torch.zeros((num_tokens, hidden), device=device, dtype=dtype, requires_grad=True)
     expert_out = torch.zeros((n_sorted, hidden), device=device, dtype=dtype, requires_grad=True)
     weights = torch.zeros((n_sorted,), device=device, dtype=dtype, requires_grad=True)
+    padded = torch.zeros((num_tokens, triton.cdiv(hidden + 1, 16) * 16), device=device, dtype=dtype)
+    MoEGatherPermute.apply(padded[:, :hidden], sorted_token_idx, inv_map)
     permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
     unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map)
     torch.autograd.grad(permuted.sum() + unpermuted.sum(), (tokens, expert_out, weights))

@@ -427,18 +427,20 @@ pass with a backward and one under `no_grad`, outside inference mode, so a first
 
 Every grouped-GEMM path,
 at any `ep_size`, also runs the routing sort, forward and backward, at the layer's `top_k` and local expert count
-(`warm_route_sort_kernels`, `halo/kernels/moe_route_sort.py`), the permute's backward and the weighted unpermute's
-forward and backward (`warm_permute_kernels`, `halo/kernels/moe_permute.py`). One token count covers every dispatch
+(`warm_route_sort_kernels`, `halo/kernels/moe_route_sort.py`), the permute and the weighted unpermute, forward and
+backward (`warm_permute_kernels`, `halo/kernels/moe_permute.py`). One token count covers every dispatch
 size: the kernels take their row, block and slot counts with `do_not_specialize`, so Triton compiles no separate
-binary per class of them (1, a multiple of 16, neither). The routing sort is the counting sort at every `ep_size`
+binary per class of them (1, a multiple of 16, neither). The permute's row copy keeps the token row stride
+specialized for its vector loads, so the warm-up runs it on a contiguous token matrix and on a view of one padded to
+a multiple of 16 columns, the two classes a receive can take. The routing sort is the counting sort at every `ep_size`
 on CUDA, sized by the receive counts or, at `ep_size` 1, by every slot: the torch construction's argsort picks its
 kernels by the slot count. The weighted unpermute's backward takes its routing-weight-gradient switch the same way, so the one warm
 compile also serves routing weights that need no gradient.
 
 A first launch also loads its kernel (CUDA lazy loading).
 `index_select` takes a separate kernel for an index of up to 16 rows, so the routing sort's backward reads the
-gate-weight gradient through `gather`, one kernel at every receive size. The token permute and GptOss's expert-bias
-gather run `index_select`, so the permute warm-up also launches it with an index of one row and of seventeen, at the
+gate-weight gradient through `gather`, one kernel at every receive size. GptOss's expert-bias
+gather runs `index_select`, so the permute warm-up also launches it with an index of one row and of seventeen, at the
 run dtype and at fp32, the expert biases' dtype under `fp32_experts` (`_warm_index_select`).
 
 The bf16 grouped GEMM's forward and input gradient pick one of two CUTLASS tiles by the mean rows per local expert,
