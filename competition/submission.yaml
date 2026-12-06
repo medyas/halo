@@ -31,10 +31,10 @@ track: "opt-gemma"
 partner_tracks: ["modal", "nebius", "firecrawl"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Bitwise-exact fused Gemma 4 kernels, plus tiled global attention where base leaves matmul attention"
+title: "Bitwise-exact fused Gemma 4 kernels and host trims, plus tiled global attention where base leaves matmul attention"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Gemma 4's per-layer elementwise work runs as fused Triton kernels that reproduce upstream transformers bit for bit: the q/k/v head RMSNorms with rotary, the sandwich norms with their residual adds, the score softmax of the head_dim-512 global layers inside base's own matmul attention, and the logit-softcapped head with its cross-entropy. Each reproduces torch's reduction order and rounding, checks itself at load and falls back to stock code on a mismatch, and every binary is built at load. AdamWBF16 folds a single EP group's power-of-two expert gradient divide into its step, and the FSDP2 gradient sweep classifies its parameters once per wrap. Where base itself leaves matmul attention for memory-efficient SDPA (past 2 GiB of saved scores: 8k tokens and up, and the large-batch points), the causal global layers run a tiled causal matmul attention instead, 5 to 7x faster per layer; that route is not bitwise with SDPA. Up to that budget the arithmetic is base's, so step 1 matches base bit for bit at 1k x1, 1k x16, 2k x1 and 4k x1."
+description: "Gemma 4's per-layer elementwise work runs as fused Triton kernels that reproduce upstream transformers bit for bit: the q/k/v head RMSNorms with rotary, the sandwich norms with their residual adds, the router's input norm and scale, the RMSNorm weight gradients, the score softmax of the head_dim-512 global layers inside base's own matmul attention, and the logit-softcapped head with its cross-entropy. The gradient clip's per-tensor norms run as one kernel per dtype group, and the MoE routing sort and the permute's row copy are retiled Triton kernels with integer-exact outputs. Each kernel reproduces torch's reduction order and rounding, checks itself at load and falls back to stock code on a mismatch, and every binary is built at load. On the host, AdamWBF16 folds a single EP group's power-of-two expert gradient divide into its step, the FSDP2 gradient sweep classifies its parameters once per wrap, and the trainer unwraps its model once per wrapped model instead of twice a step. Where base itself leaves matmul attention for memory-efficient SDPA (past 2 GiB of saved scores: 8k tokens and up, and the large-batch points), the causal global layers run a tiled causal matmul attention instead, 5 to 7x faster per layer; that route is not bitwise with SDPA. Up to that budget the arithmetic is base's, so step 1 matches base bit for bit at 1k x1, 1k x16, 2k x1 and 4k x1."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -72,70 +72,70 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 10274.9
-  value: 15412.7
+  baseline: 9423.5
+  value: 14185.0
   conditions: 'reference row gemma4-26b-a4b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded warm-up
-    launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.5000 (+50.00%):
-    the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (seq 2k, batch
-    1). Not measured: seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit
-    on the base and head. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean.
-    Peak allocated GiB, base/head: seq 1k, batch 1 101.8/101.9; seq 1k, largest batch that fits (16) 231.0/205.7; seq 2k,
-    batch 1 101.8/101.8; seq 2k, largest batch that fits (8) 225.2/197.5; seq 4k, batch 1 121.9/116.4; seq 4k, largest batch
-    that fits (5) 261.9/227.0; seq 8k, batch 1 151.7/138.4; seq 8k, largest batch that fits (2) 225.1/197.7; seq 16k, batch
-    1 225.2/197.6; seq 16k, largest batch that fits (1) 225.2/197.6; seq 32k, batch 1 -/-; seq 32k, largest batch that fits
-    (1) -/-. Median seconds from launch to the end of step 1, base/head: seq 1k, batch 1 45.8/46.5; seq 1k, largest batch
-    that fits (16) 47.4/47.9; seq 2k, batch 1 46.0/45.0; seq 2k, largest batch that fits (8) 47.1/46.8; seq 4k, batch 1 46.3/45.1;
-    seq 4k, largest batch that fits (5) 47.2/47.4; seq 8k, batch 1 45.4/47.1; seq 8k, largest batch that fits (2) 47.3/47.0;
-    seq 16k, batch 1 48.6/47.8; seq 16k, largest batch that fits (1) 48.6/47.8; seq 32k, batch 1 -/-; seq 32k, largest batch
-    that fits (1) -/-. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 46.7/47.5;
-    seq 1k, largest batch that fits (16) 51.5/51.3; seq 2k, batch 1 47.1/46.1; seq 2k, largest batch that fits (8) 50.9/50.1;
-    seq 4k, batch 1 47.8/46.4; seq 4k, largest batch that fits (5) 54.8/51.0; seq 8k, batch 1 48.9/48.9; seq 8k, largest batch
-    that fits (2) 53.0/50.0; seq 16k, batch 1 56.7/51.2; seq 16k, largest batch that fits (1) 56.7/51.2; seq 32k, batch 1
-    -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm, the base''s median and range and the head''s median,
-    printed and not judged: seq 1k, batch 1 835.5 (820.4 to 835.9)/821.0; seq 1k, largest batch that fits (16) 1,201.3 (1,201.3
-    to 1,201.3)/1,201.3; seq 2k, batch 1 410.3 (410.3 to 410.3)/410.3; seq 2k, largest batch that fits (8) 404.8 (404.8 to
-    404.8)/373.5; seq 4k, batch 1 291.3 (291.3 to 291.3)/291.3; seq 4k, largest batch that fits (5) 600.8 (596.9 to 614.3)/1,375.4;
-    seq 8k, batch 1 337.3 (337.2 to 337.4)/322.7; seq 8k, largest batch that fits (2) 348.3 (347.4 to 349.2)/359.0; seq 16k,
-    batch 1 565.9 (565.6 to 568.5)/540.6; seq 16k, largest batch that fits (1) 565.9 (565.6 to 568.5)/540.6; seq 32k, batch
-    1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The update record, printed and not judged: the fewest
-    parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer steps
-    matched the first base repeat''s: seq 1k, batch 1 627/627, as the first base repeat; seq 1k, largest batch that fits (16)
-    627/627, as the first base repeat; seq 2k, batch 1 627/627, as the first base repeat; seq 2k, largest batch that fits
-    (8) 627/627, as the first base repeat; seq 4k, batch 1 627/627, as the first base repeat; seq 4k, largest batch that fits
-    (5) 627/627, as the first base repeat; seq 8k, batch 1 627/627, as the first base repeat; seq 8k, largest batch that fits
-    (2) 627/627, as the first base repeat; seq 16k, batch 1 627/627, as the first base repeat; seq 16k, largest batch that
-    fits (1) 627/627, as the first base repeat.'
+    launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.5053 (+50.53%):
+    the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (seq 1k, batch
+    1; seq 2k, batch 1). Not measured: seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch that fits
+    (1) does not fit on the base and head. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss,
+    loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch 1 101.8/101.8; seq 1k, largest batch that fits (16)
+    231.1/203.1; seq 2k, batch 1 101.9/101.9; seq 2k, largest batch that fits (8) 225.1/195.0; seq 4k, batch 1 121.9/115.7;
+    seq 4k, largest batch that fits (5) 261.9/223.9; seq 8k, batch 1 151.6/137.1; seq 8k, largest batch that fits (2) 225.2/195.0;
+    seq 16k, batch 1 225.2/195.0; seq 16k, largest batch that fits (1) 225.2/195.0; seq 32k, batch 1 -/-; seq 32k, largest
+    batch that fits (1) -/-. Median seconds from launch to the end of step 1, base/head: seq 1k, batch 1 65.2/66.0; seq 1k,
+    largest batch that fits (16) 65.5/66.4; seq 2k, batch 1 67.7/69.7; seq 2k, largest batch that fits (8) 64.9/69.2; seq
+    4k, batch 1 61.4/62.2; seq 4k, largest batch that fits (5) 67.5/67.0; seq 8k, batch 1 67.8/67.6; seq 8k, largest batch
+    that fits (2) 66.1/66.1; seq 16k, batch 1 67.7/68.8; seq 16k, largest batch that fits (1) 67.7/68.8; seq 32k, batch 1
+    -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start of the measured window, base/head:
+    seq 1k, batch 1 66.6/67.3; seq 1k, largest batch that fits (16) 69.7/69.8; seq 2k, batch 1 69.2/71.1; seq 2k, largest
+    batch that fits (8) 68.9/72.8; seq 4k, batch 1 63.2/63.6; seq 4k, largest batch that fits (5) 75.3/70.7; seq 8k, batch
+    1 71.3/69.6; seq 8k, largest batch that fits (2) 72.1/69.2; seq 16k, batch 1 76.0/72.1; seq 16k, largest batch that fits
+    (1) 76.0/72.1; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm, the base''s median
+    and range and the head''s median, printed and not judged: seq 1k, batch 1 813.7 (806.6 to 829.2)/827.6; seq 1k, largest
+    batch that fits (16) 1,201.3 (1,201.3 to 1,201.3)/1,201.3; seq 2k, batch 1 410.3 (410.3 to 410.3)/410.3; seq 2k, largest
+    batch that fits (8) 404.8 (404.8 to 404.8)/373.5; seq 4k, batch 1 291.3 (291.3 to 291.3)/291.3; seq 4k, largest batch
+    that fits (5) 606.4 (604.8 to 614.8)/1,375.4; seq 8k, batch 1 336.8 (336.7 to 337.6)/322.7; seq 8k, largest batch that
+    fits (2) 347.9 (347.3 to 348.8)/359.0; seq 16k, batch 1 570.2 (565.3 to 571.8)/540.6; seq 16k, largest batch that fits
+    (1) 570.2 (565.3 to 571.8)/540.6; seq 32k, batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The
+    update record, printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head,
+    and whether every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 627/627, as the first base
+    repeat; seq 1k, largest batch that fits (16) 627/627, as the first base repeat; seq 2k, batch 1 627/627, as the first
+    base repeat; seq 2k, largest batch that fits (8) 627/627, as the first base repeat; seq 4k, batch 1 627/627, as the first
+    base repeat; seq 4k, largest batch that fits (5) 627/627, as the first base repeat; seq 8k, batch 1 627/627, as the first
+    base repeat; seq 8k, largest batch that fits (2) 627/627, as the first base repeat; seq 16k, batch 1 627/627, as the first
+    base repeat; seq 16k, largest batch that fits (1) 627/627, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 4485.1
-    value: 4987.7
+    baseline: 3505.2
+    value: 3737.0
   - label: seq 1k, largest batch that fits (16)
-    baseline: 16457.7
-    value: 19764.9
+    baseline: 16194.4
+    value: 20510.7
   - label: seq 2k, batch 1
-    baseline: 8425.1
-    value: 8813.5
+    baseline: 6416.4
+    value: 6327.4
   - label: seq 2k, largest batch that fits (8)
-    baseline: 17000.4
-    value: 21367.8
+    baseline: 16560.3
+    value: 19692.9
   - label: seq 4k, batch 1
-    baseline: 12074.2
-    value: 13683.0
+    baseline: 10495.9
+    value: 12935.9
   - label: seq 4k, largest batch that fits (5)
-    baseline: 10369.1
-    value: 23527.5
+    baseline: 10300.2
+    value: 23151.8
   - label: seq 8k, batch 1
-    baseline: 10278.3
-    value: 18871.4
+    baseline: 9895.2
+    value: 17761.7
   - label: seq 8k, largest batch that fits (2)
-    baseline: 11537.1
-    value: 22191.9
+    baseline: 11326.4
+    value: 22588.5
   - label: seq 16k, batch 1
-    baseline: 8132.2
-    value: 20512.1
+    baseline: 8018.7
+    value: 21301.9
   - label: seq 16k, largest batch that fits (1)
-    baseline: 8132.2
-    value: 20512.1
+    baseline: 8018.7
+    value: 21301.9
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -211,12 +211,12 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/artifacts/opt-gemma-final"]  # paths with logs, traces or profiles
+artifacts: ["competition/artifacts/opt-gemma-final", "competition/artifacts/opt-gemma-floor-cc82208f"]  # paths with logs, traces or profiles
 agents:             # coding agents used
   - {name: "Claude Code", model: "claude-opus-5-5"}
   - {name: "Claude Code subagents", model: "claude-opus-5-5, claude-fable-5-2"}
-notes: "Measured on Modal, 2x NVIDIA B300 SXM6, image public.ecr.aws/whitecircle/halo:blackwell-1.3.0, with no HALO_ variable set and PYTORCH_CUDA_ALLOC_CONF unset, as the judges run it. The job cloned whitecircle/halo at base_commit, applied the diff to the submitted commit, checked that the tree hash equals the submitted commit's tree, and committed it in the job, which is why the kit names the head 43c1f76982a5. run.minutes is one launch from a warm model cache (about 50 s to the end of step 1 plus 25 steps); the first run also downloads the model and builds the 16k data. Design ideas were also discussed with other models (GPT-6.2, Muse Spark 1.3, Mistral Large 4, GLM-5.4, DeepSeek V4.1, Kimi K3.1) through the pi CLI; all code was written and checked in Claude Code."           # free form: anything else the judges should know
-limitations: "seq 2k x1 is within noise (1.000). 32k x1 fits on neither side. The tiled global route changes the bf16 arithmetic at the points past base's matmul budget (2k x8, 4k x5, 8k, 16k); every kit check passed there on every repeat. At 4k x5 the base peaks at 261.9 GiB of about 268, so a rerun may find a different largest batch for the base. Measured on B300 only; Hopper was not re-measured on this commit."     # free form: where it does not help, what it costs, what you did not test
+notes: "Measured on Modal, 2x NVIDIA B300 SXM6, image public.ecr.aws/whitecircle/halo:blackwell-1.3.0, with no HALO_ variable set and PYTORCH_CUDA_ALLOC_CONF unset, as the judges run it. Each job cloned whitecircle/halo at base_commit, applied the diff to the submitted code commit 9c962e9d51a752c089ef87a8a1efe48bdda9b310, checked that the tree hash equals its tree (59e52738dce57079767abb81144565fbb71e53c4), and committed it in the job, which is why the kit names the head 351b612fff85. The kit run took two jobs. The first (job-run1.log) passed the past-budget points and was stopped by its own 150-minute limit during seq 4k, batch 1. The second (job-run2-resume.log) recreated the identical in-job commit (same tree, parent and commit date), restored the first job's launch records and reran the same compare.py run command, which read back the 51 launches the first job had finished and measured the rest. The kit's interpreter-directory record was not carried over: the second job is a fresh container from the same image, and the kit recorded a new one at its start. Because of this, seq 4k, batch 1 mixes the first job's base repeat 1 (10,394.0) with the second job's other two base repeats and all three head repeats; from the second job's launches alone that point is 1.214 and the gain 1.5028. An earlier kit run of commit cc82208f on another B300 node gave 1.5000 (competition/artifacts/opt-gemma-floor-cc82208f); this node's base was slower at the short points (seq 1k, batch 1: 3,505.2 here, 4,485.1 there), so the two gains are within run-to-run noise of each other. run.minutes is one launch from a warm model cache (about 66 s to the end of step 1 plus 25 steps). Design ideas were also discussed with other models (GPT-6.2, Muse Spark 1.3, Mistral Large 4, GLM-5.4, DeepSeek V4.1, Kimi K3.1) through the pi CLI; all code was written and checked in Claude Code."           # free form: anything else the judges should know
+limitations: "seq 1k x1 and seq 2k x1 are within noise (1.000). 32k x1 fits on neither side. The tiled global route changes the bf16 arithmetic at the points past base's matmul budget (2k x8, 4k x5, 8k, 16k); every kit check passed there on every repeat. At 4k x5 the base peaks at 261.9 GiB of about 268, so a rerun may find a different largest batch for the base. Measured on B300 only; Hopper was not re-measured on this commit."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

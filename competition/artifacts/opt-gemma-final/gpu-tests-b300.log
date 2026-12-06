@@ -1,477 +1,208 @@
-[local] submit 2026-12-05 16:18:33 gpu=B300:1 cpu=8.0 mem=64GiB timeout=16min source=clone repo=C:/projects/halo-floor head=cc82208fe7b9811927f157aeaae3c6db2903c219 tree=43bf19ec183c5280d947bf8e263c0bc245f11fe1 base=db5cca3f2f529557a50dc9c76d116469dfbbdb32 patch_b64=173424B
-[runner] CONTAINER_START epoch=1796483923 queue_seconds=9
+[local] submit 2026-12-06 17:50:14 gpu=B300:1 cpu=8.0 mem=64GiB timeout=35min source=clone repo=C:/projects/halo-merge head=62eb5c61fbca305ed5a0237de7f3e7fd11c5d551 tree=59e52738dce57079767abb81144565fbb71e53c4 base=db5cca3f2f529557a50dc9c76d116469dfbbdb32 patch_b64=224856B
+[runner] CONTAINER_START epoch=1796575833 queue_seconds=18
 [runner] base db5cca3 Train Muse Spark over its 4-bit NVFP4 release with frozen expert banks
-[runner] patch sha256 8227080fbd9542c4
-[runner] tree verified 43bf19ec183c5280d947bf8e263c0bc245f11fe1
-[p1 +0s] tree 43bf19ec183c5280d947bf8e263c0bc245f11fe1 = cc82208f's
-tanh imports ok
+[runner] patch sha256 6ade2ae2d428e437
+[runner] tree verified 59e52738dce57079767abb81144565fbb71e53c4
+[p1 +0s] tree 59e52738dce57079767abb81144565fbb71e53c4 = the head tree
 index, name, compute_cap, memory.total [MiB], driver_version
 0, NVIDIA B300 SXM6 AC, 10.3, 275040 MiB, 620.70.06
-torch 2.11.0+cu130 cuda 13.0 triton 3.6.0 transformers 5.24.1 NVIDIA B300 SXM6 AC (10, 3)
-[p1 +17s] START optimizers/test_ep_grad_divide_fold
-[p1 +45s] END optimizers/test_ep_grad_divide_fold rc=0
-[p1 +45s] START exhaustive tanh
-[p1 +45s] START optimizers/test_adamw_bf16
-[p1 +200s] END optimizers/test_adamw_bf16 rc=0
-[p1 +200s] END exhaustive tanh rc=0
-[p1 +200s] START kernels/test_head_norm_rotary
-[p1 +246s] END kernels/test_head_norm_rotary rc=0
-[p1 +246s] START kernels/test_sandwich_norms
-[p1 +299s] END kernels/test_sandwich_norms rc=0
-[p1 +299s] START kernels/test_gemma4_warm_up
-[p1 +344s] END kernels/test_gemma4_warm_up rc=0
-[p1 +344s] START kernels/test_score_softmax
-[p1 +344s] START kernels/test_softcapped_cross_entropy
-[p1 +368s] END kernels/test_score_softmax rc=0
-[p1 +378s] END kernels/test_softcapped_cross_entropy rc=0
-[p1 +378s] START kernels/test_causal_matmul_attention
-[p1 +378s] START kernels/test_sdpa_flex_sliding
-[p1 +435s] END kernels/test_causal_matmul_attention rc=0
-[p1 +477s] END kernels/test_sdpa_flex_sliding rc=0
-[p1 +477s] START kernels/test_short_sliding_attention
-[p1 +521s] END kernels/test_short_sliding_attention rc=0
-==================== FULL LOG tanh_exhaustive
-device NVIDIA B300 SXM6 AC capability (10, 3) torch 2.11.0+cu130 triton 3.6.0
-inputs: 65536 bf16 patterns, 65280 finite, 2 inf, 254 nan
-forward:
-  tanh.approx(x) vs torch.tanh(x)                            finite mismatches      0 / 65280   non-finite inputs differing    0 / 256
-  softcap tanh_out vs torch.tanh(x / 30.0)                   finite mismatches      0 / 65280   non-finite inputs differing    0 / 256
-  softcap capped vs torch.tanh(x / 30.0) * 30.0              finite mismatches      0 / 65280   non-finite inputs differing    0 / 256
-backward (upstream gradient fp32 on the upcast capped logits):
-  softcap backward, g ~ N(0, 1e-09)                          finite mismatches      0 / 65280   non-finite inputs differing    0 / 256
-  softcap backward, g ~ N(0, 1e-06)                          finite mismatches      0 / 65280   non-finite inputs differing    0 / 256
-  softcap backward, g ~ N(0, 0.001)                          finite mismatches      0 / 65280   non-finite inputs differing    0 / 256
-  softcap backward, g ~ N(0, 1)                              finite mismatches      0 / 65280   non-finite inputs differing    0 / 256
-  softcap backward, g ~ N(0, 1000)                           finite mismatches      0 / 65280   non-finite inputs differing    0 / 256
-EXHAUSTIVE_TANH PASS
-rc=0
-==================== FULL LOG optimizers/test_ep_grad_divide_fold
+[p1 +0s] START kernels/test_tensor_norms
+[p1 +0s] START kernels/test_index_gather
+[p1 +30s] END kernels/test_index_gather rc=0
+[p1 +43s] END kernels/test_tensor_norms rc=0
+[p1 +43s] START kernels/test_rms_norm_weight_grad
+[p1 +43s] START kernels/test_router_input_norm
+[p1 +72s] END kernels/test_router_input_norm rc=0
+[p1 +244s] END kernels/test_rms_norm_weight_grad rc=0
+[p1 +244s] START kernels/test_sandwich_norms
+[p1 +293s] END kernels/test_sandwich_norms rc=0
+[p1 +293s] START kernels/test_head_norm_rotary
+[p1 +385s] END kernels/test_head_norm_rotary rc=0
+[p1 +385s] START kernels/test_gemma4_warm_up
+[p1 +434s] END kernels/test_gemma4_warm_up rc=0
+[p1 +434s] START kernels/test_short_sliding_attention
+[p1 +478s] END kernels/test_short_sliding_attention rc=0
+[p1 +478s] START kernels/test_moe_permute
+[p1 +499s] END kernels/test_moe_permute rc=0
+[p1 +499s] START parallelism/ep/test_ep_sort_sync_free
+[p1 +810s] END parallelism/ep/test_ep_sort_sync_free rc=0
+==================== FULL LOG kernels/test_tensor_norms
 NCCL version 2.31.2+cuda13.3
 
-[2026-12-05 15:19:26] modal:162:162 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+[2026-12-06 16:51:08] modal:161:161 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
 
-[2026-12-05 15:19:26] modal:162:162 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+[2026-12-06 16:51:08] modal:161:161 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
 
-[2026-12-05 15:19:26] modal:162:162 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
-12/05/2026 15:19:26 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
-12/05/2026 15:19:26 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
-12/05/2026 15:19:26 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
+[2026-12-06 16:51:08] modal:161:161 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+12/06/2026 16:51:08 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
+12/06/2026 16:51:08 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
+12/06/2026 16:51:08 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
 CUDA device: NVIDIA B300 SXM6 AC, capability (10, 3)
-  width=None divisor=2 max_norm=1.0: norms ['8150.17', '7752.8', 'inf', '8150.03'], 42 tensors compared
-  width=None divisor=2 max_norm=1000000000.0: norms ['8150.17', '7752.8', 'inf', '8150.03'], 42 tensors compared
-  width=None divisor=4 max_norm=1.0: norms ['4891.1', '4723.91', 'inf', '4890.08'], 42 tensors compared
-  width=None divisor=4 max_norm=1000000000.0: norms ['4891.1', '4723.91', 'inf', '4890.08'], 42 tensors compared
-  width=None divisor=8 max_norm=1.0: norms ['3646.54', '3587.16', 'inf', '3644.91'], 42 tensors compared
-  width=None divisor=8 max_norm=1000000000.0: norms ['3646.54', '3587.16', 'inf', '3644.91'], 42 tensors compared
-  width=None divisor=3 max_norm=1.0: norms ['5911.24', '5666.89', 'inf', '5910.57'], 42 tensors compared
-  width=None divisor=3 max_norm=1000000000.0: norms ['5911.24', '5666.89', 'inf', '5910.57'], 42 tensors compared
-  width=256 divisor=2 max_norm=1.0: norms ['8150.17', '7752.8', 'inf', '8150.03'], 42 tensors compared
-  width=256 divisor=2 max_norm=1000000000.0: norms ['8150.17', '7752.8', 'inf', '8150.03'], 42 tensors compared
-  width=256 divisor=4 max_norm=1.0: norms ['4891.1', '4723.91', 'inf', '4890.08'], 42 tensors compared
-  width=256 divisor=4 max_norm=1000000000.0: norms ['4891.1', '4723.91', 'inf', '4890.08'], 42 tensors compared
-  width=256 divisor=8 max_norm=1.0: norms ['3646.54', '3587.16', 'inf', '3644.91'], 42 tensors compared
-  width=256 divisor=8 max_norm=1000000000.0: norms ['3646.54', '3587.16', 'inf', '3644.91'], 42 tensors compared
-  width=256 divisor=3 max_norm=1.0: norms ['5911.24', '5666.89', 'inf', '5910.57'], 42 tensors compared
-  width=256 divisor=3 max_norm=1000000000.0: norms ['5911.24', '5666.89', 'inf', '5910.57'], 42 tensors compared
-  PASSED: the folded divide keeps every weight, moment and norm bit
-[Rank 0]   PASS: fold_keeps_every_bit_of_the_in_place_divide
+[Rank 0]   PASS: the_norms_are_torchs_bit_for_bit
+12/06/2026 16:51:17 - WARNING - halo.kernels.tensor_norms - The tensor-norm kernels differ from torch._foreach_norm's bits on NVIDIA B300 SXM6 AC, so the gradient clip takes torch's per-chunk launches (about 3x the GPU time on B300).
+[Rank 0]   PASS: a_swapped_lane_mapping_is_caught
+  max_norm=1.0: 75 kernel calls, 24 of 25 norms above 1, 42 tensors
+  max_norm=1000000000.0: 75 kernel calls, 24 of 25 norms above 1, 42 tensors
+[Rank 0]   PASS: the_clip_keeps_every_bit_of_torchs_norm
+[Rank 0]   PASS: no_kernel_compiles_after_the_first_call
 [Rank 0] 
 --- checks ---
-[Rank 0]   fold_keeps_every_bit_of_the_in_place_divide: PASS
+[Rank 0]   the_norms_are_torchs_bit_for_bit: PASS
+[Rank 0]   a_swapped_lane_mapping_is_caught: PASS
+[Rank 0]   the_clip_keeps_every_bit_of_torchs_norm: PASS
+[Rank 0]   no_kernel_compiles_after_the_first_call: PASS
 [Rank 0] 
 RESULT: PASS
-__HALO_TEST_RESULT__ {"status": "pass", "checks": {"fold_keeps_every_bit_of_the_in_place_divide": true}, "metrics": {}}
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_norms_are_torchs_bit_for_bit": true, "a_swapped_lane_mapping_is_caught": true, "the_clip_keeps_every_bit_of_torchs_norm": true, "no_kernel_compiles_after_the_first_call": true}, "metrics": {}}
 rc=0
-==================== FULL LOG optimizers/test_adamw_bf16
+==================== FULL LOG kernels/test_rms_norm_weight_grad
 NCCL version 2.31.2+cuda13.3
 
-[2026-12-05 15:19:48] modal:293:293 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+[2026-12-06 16:51:41] modal:332:332 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
 
-[2026-12-05 15:19:48] modal:293:293 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+[2026-12-06 16:51:41] modal:332:332 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
 
-[2026-12-05 15:19:48] modal:293:293 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
-12/05/2026 15:19:48 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
-12/05/2026 15:19:48 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
-12/05/2026 15:19:48 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
-CUDA device:     NVIDIA B300 SXM6 AC
-Model size:      50.3M params
-TEST 1: Dtype verification
-  PASSED: All params bf16, all states bf16
-[Rank 0]   PASS: dtypes
-
-TEST 2: Loss comparison vs baselines
-  Pure BF16:      loss=1.324260  stale%=0.4191
-  FP32 master:    loss=1.052371  stale%=0.0000
-  AdamWBF16 (SR): loss=1.052102  stale%=0.6494
-  Gap to fp32 master: bf16=0.271889, SR=0.000269
-  PASSED: AdamWBF16 loss closer to fp32 master than pure bf16
-[Rank 0]   PASS: vs_baselines
-
-TEST 3: Mixed dtype model (bf16 + fp32 params)
-  BF16 params: 37.8M, FP32 params: 12.6M
-  Final loss: 1.984229 (started at 2.045387)
-  PASSED: Mixed dtype model trains correctly, dtypes preserved
-[Rank 0]   PASS: mixed_dtypes
-
-TEST 4: Weight decay param groups
-  Final loss: -0.019165
-  PASSED: Param groups with different weight decay step with a finite loss
-[Rank 0]   PASS: weight_decay_groups
-
-TEST 6: SR removes the second-moment bias (Triton)
-  fp32=3.936e-09  nearest=2.736e-09  SR=3.945e-09
-  PASSED: Triton SR keeps the second moment unbiased
-[Rank 0]   PASS: sr_removes_second_moment_bias
-
-TEST 8: SR removes the second-moment bias (eager fallback)
-  fp32=3.936e-09  nearest=2.736e-09  SR=3.946e-09
-  PASSED: eager-path SR keeps the second moment unbiased
-[Rank 0]   PASS: sr_removes_second_moment_bias_eager
-
-TEST 7: exp_avg stays nearest-rounded (no SR on the first moment)
-  [Triton] exp_avg bit-identical across SR noise and == nearest ref; weight/easq vary (SR)
-  [eager] exp_avg bit-identical across SR noise and == nearest ref; weight/easq vary (SR)
-  PASSED: exp_avg is nearest-rounded on both paths; SR confined to weight + exp_avg_sq
-[Rank 0]   PASS: exp_avg_stays_nearest
-
-TEST 9: an optimizer step advances param._version (low-precision cache invalidation)
-  Triton: _version 0 -> 1, quantized weight tracked the master
-  eager: _version 0 -> 2, quantized weight tracked the master
-  PASSED: both paths invalidate the low-precision weight cache
-[Rank 0]   PASS: step_advances_the_version_counter
-
-TEST 10: every optimizer advances param._version (low-precision cache invalidation)
-  AdamWBF16 (Triton): _version 0 -> 1, cache tracked the master
-  AdamWBF16 (eager): _version 0 -> 2, cache tracked the master
-Auto-tuning 1 restart position(s) for Gram Newton-Schulz...
-Testing 4 combinations of 1 restart position(s)...
-  [1/4] Best so far: [1] with condition number of Q = 456.344
-  [2/4] Best so far: [2] with condition number of Q = 84.572
-  [3/4] Best so far: [2] with condition number of Q = 84.572
-  [4/4] Best so far: [2] with condition number of Q = 84.572
-
-Best restart locations (set `gram_newton_schulz_reset_iterations` in newton_schulz/gram_newton_schulz.py to this): [2] with condition number of Q = 84.572
-Selected restart positions: [2]
-  Muon (fused step): _version 0 -> 1, cache tracked the master
-  FlashAdamW: _version 0 -> 1, cache tracked the master
-  PASSED: no optimizer leaves the low-precision cache stale
-[Rank 0]   PASS: every_optimizer_advances_the_version_counter
-[Rank 0]   PASS: deferred_grad_scale_matches_prescaled_grads
-[Rank 0]   PASS: deferred_grad_divide_matches_divided_grads
-[Rank 0]   PASS: deferred_grad_scale_is_consumed_once_and_cleared_by_zero_grad
-
-TEST 5: State dict save/load roundtrip
-  PASSED: State dict roundtrip preserves all optimizer state
-[Rank 0]   PASS: state_dict_roundtrip
-
-TEST 11: A restored optimizer replays the uninterrupted run's rounding
-  [AdamWBF16 (Triton)] every param bit-identical to the uninterrupted run
-Auto-tuning 1 restart position(s) for Gram Newton-Schulz...
-Testing 4 combinations of 1 restart position(s)...
-  [1/4] Best so far: [1] with condition number of Q = 456.344
-  [2/4] Best so far: [2] with condition number of Q = 84.572
-  [3/4] Best so far: [2] with condition number of Q = 84.572
-  [4/4] Best so far: [2] with condition number of Q = 84.572
-
-Best restart locations (set `gram_newton_schulz_reset_iterations` in newton_schulz/gram_newton_schulz.py to this): [2] with condition number of Q = 84.572
-Selected restart positions: [2]
-Auto-tuning 1 restart position(s) for Gram Newton-Schulz...
-Testing 4 combinations of 1 restart position(s)...
-  [1/4] Best so far: [1] with condition number of Q = 456.344
-  [2/4] Best so far: [2] with condition number of Q = 84.572
-  [3/4] Best so far: [2] with condition number of Q = 84.572
-  [4/4] Best so far: [2] with condition number of Q = 84.572
-
-Best restart locations (set `gram_newton_schulz_reset_iterations` in newton_schulz/gram_newton_schulz.py to this): [2] with condition number of Q = 84.572
-Selected restart positions: [2]
-Auto-tuning 1 restart position(s) for Gram Newton-Schulz...
-Testing 4 combinations of 1 restart position(s)...
-  [1/4] Best so far: [1] with condition number of Q = 456.344
-  [2/4] Best so far: [2] with condition number of Q = 84.572
-  [3/4] Best so far: [2] with condition number of Q = 84.572
-  [4/4] Best so far: [2] with condition number of Q = 84.572
-
-Best restart locations (set `gram_newton_schulz_reset_iterations` in newton_schulz/gram_newton_schulz.py to this): [2] with condition number of Q = 84.572
-Selected restart positions: [2]
-  [Muon (fused step)] every param bit-identical to the uninterrupted run
-  PASSED: restored optimizers round as the uninterrupted run did
-[Rank 0]   PASS: restore_replays_the_rounding
-[Rank 0] 
---- checks ---
-[Rank 0]   dtypes: PASS
-[Rank 0]   vs_baselines: PASS
-[Rank 0]   mixed_dtypes: PASS
-[Rank 0]   weight_decay_groups: PASS
-[Rank 0]   sr_removes_second_moment_bias: PASS
-[Rank 0]   sr_removes_second_moment_bias_eager: PASS
-[Rank 0]   exp_avg_stays_nearest: PASS
-[Rank 0]   step_advances_the_version_counter: PASS
-[Rank 0]   every_optimizer_advances_the_version_counter: PASS
-[Rank 0]   deferred_grad_scale_matches_prescaled_grads: PASS
-[Rank 0]   deferred_grad_divide_matches_divided_grads: PASS
-[Rank 0]   deferred_grad_scale_is_consumed_once_and_cleared_by_zero_grad: PASS
-[Rank 0]   state_dict_roundtrip: PASS
-[Rank 0]   restore_replays_the_rounding: PASS
-[Rank 0] 
-RESULT: PASS
-__HALO_TEST_RESULT__ {"status": "pass", "checks": {"dtypes": true, "vs_baselines": true, "mixed_dtypes": true, "weight_decay_groups": true, "sr_removes_second_moment_bias": true, "sr_removes_second_moment_bias_eager": true, "exp_avg_stays_nearest": true, "step_advances_the_version_counter": true, "every_optimizer_advances_the_version_counter": true, "deferred_grad_scale_matches_prescaled_grads": true, "deferred_grad_divide_matches_divided_grads": true, "deferred_grad_scale_is_consumed_once_and_cleared_by_zero_grad": true, "state_dict_roundtrip": true, "restore_replays_the_rounding": true}, "me
-rc=0
-==================== FULL LOG kernels/test_causal_matmul_attention
-NCCL version 2.31.2+cuda13.3
-
-[2026-12-05 15:25:22] modal:7407:7407 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
-
-[2026-12-05 15:25:22] modal:7407:7407 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
-
-[2026-12-05 15:25:22] modal:7407:7407 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
-12/05/2026 15:25:22 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
-12/05/2026 15:25:22 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
-12/05/2026 15:25:22 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
-/usr/local/lib/python3.12/dist-packages/torch/autograd/graph.py:869: UserWarning: Attempting to run cuBLAS, but there was no current CUDA context! Attempting to set the primary context... (Triggered internally at /pytorch/aten/src/ATen/cuda/CublasHandlePool.cpp:335.)
-  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
-[Rank 0]   256 x1 (1 tiles) output: tiled 1.50e-03, mem-efficient SDPA 1.22e-03
-[Rank 0]   256 x1 (1 tiles) query grad: tiled 7.72e-03, mem-efficient SDPA 6.45e-03
-[Rank 0]   256 x1 (1 tiles) key grad: tiled 7.70e-03, mem-efficient SDPA 6.64e-03
-[Rank 0]   256 x1 (1 tiles) value grad: tiled 1.90e-03, mem-efficient SDPA 2.50e-03
-[Rank 0]   1100 x1 (2 tiles) output: tiled 1.60e-03, mem-efficient SDPA 1.29e-03
-[Rank 0]   1100 x1 (2 tiles) query grad: tiled 7.44e-03, mem-efficient SDPA 6.42e-03
-[Rank 0]   1100 x1 (2 tiles) key grad: tiled 7.37e-03, mem-efficient SDPA 6.59e-03
-[Rank 0]   1100 x1 (2 tiles) value grad: tiled 1.94e-03, mem-efficient SDPA 2.53e-03
-[Rank 0]   2048 x1 (2 tiles) output: tiled 1.65e-03, mem-efficient SDPA 1.32e-03
-[Rank 0]   2048 x1 (2 tiles) query grad: tiled 7.24e-03, mem-efficient SDPA 6.29e-03
-[Rank 0]   2048 x1 (2 tiles) key grad: tiled 7.16e-03, mem-efficient SDPA 6.45e-03
-[Rank 0]   2048 x1 (2 tiles) value grad: tiled 1.96e-03, mem-efficient SDPA 2.55e-03
-[Rank 0]   4096 x2 (8 tiles) output: tiled 1.67e-03, mem-efficient SDPA 1.34e-03
-[Rank 0]   4096 x2 (8 tiles) query grad: tiled 7.19e-03, mem-efficient SDPA 6.18e-03
-[Rank 0]   4096 x2 (8 tiles) key grad: tiled 7.12e-03, mem-efficient SDPA 6.34e-03
-[Rank 0]   4096 x2 (8 tiles) value grad: tiled 1.96e-03, mem-efficient SDPA 2.56e-03
-[Rank 0]   PASS: matches_fp64_within_mem_efficient_sdpa_error
-[Rank 0]   PASS: frozen_inputs_and_no_grad_change_nothing
-[Rank 0]   PASS: the_budget_decides_the_route
-12/05/2026 15:25:29 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
-12/05/2026 15:25:29 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
-12/05/2026 15:25:29 - INFO - halo.models.attention.sdpa_flex_sliding - Registered attention 'sdpa_flex_sliding': masked causal layers (sliding windows, packed documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on matmul attention or, past its budget, tiled causal attention (packed rows: per-document mem-efficient attention), the rest on SDPA; tiled global attention on, short sliding attention off.
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:29,700 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-[Rank 0]   PASS: every_global_layer_takes_the_budgeted_route_at_batch_above_one
-[Rank 0]   PASS: dispatch_takes_only_causal_square_calls
-[Rank 0]   PASS: unsupported_inputs_are_refused
-[Rank 0]   PASS: no_compile_after_the_warm_up
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:46,036 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-[Rank 0]   PASS: the_model_warm_up_compiles_the_tiled_kernels
-12/05/2026 15:25:46 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
-12/05/2026 15:25:46 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
-[Rank 0]   2048 x8 peak GiB, tiled / mem-efficient SDPA: one layer 4.14 / 3.86, 5 layers 6.39 / 6.87
-[Rank 0]   4096 x4 peak GiB, tiled / mem-efficient SDPA: one layer 4.05 / 3.88, 5 layers 6.30 / 6.88
-[Rank 0]   8192 x2 peak GiB, tiled / mem-efficient SDPA: one layer 4.01 / 3.88, 5 layers 6.26 / 6.88
-[Rank 0]   16384 x1 peak GiB, tiled / mem-efficient SDPA: one layer 3.99 / 3.88, 5 layers 6.24 / 6.88
-[Rank 0]   32768 x1 peak GiB, tiled / mem-efficient SDPA: one layer 7.93 / 7.69, 5 layers 12.43 / 13.70
-[Rank 0]   PASS: peak_is_no_higher_than_the_replaced_path
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:59,123 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-[Rank 0]   PASS: the_off_switch_keeps_base_paths
-[Rank 0] 
---- checks ---
-[Rank 0]   matches_fp64_within_mem_efficient_sdpa_error: PASS
-[Rank 0]   frozen_inputs_and_no_grad_change_nothing: PASS
-[Rank 0]   the_budget_decides_the_route: PASS
-[Rank 0]   every_global_layer_takes_the_budgeted_route_at_batch_above_one: PASS
-[Rank 0]   dispatch_takes_only_causal_square_calls: PASS
-[Rank 0]   unsupported_inputs_are_refused: PASS
-[Rank 0]   no_compile_after_the_warm_up: PASS
-[Rank 0]   the_model_warm_up_compiles_the_tiled_kernels: PASS
-[Rank 0]   peak_is_no_higher_than_the_replaced_path: PASS
-[Rank 0]   the_off_switch_keeps_base_paths: PASS
-[Rank 0] 
-RESULT: PASS
-__HALO_TEST_RESULT__ {"status": "pass", "checks": {"matches_fp64_within_mem_efficient_sdpa_error": true, "frozen_inputs_and_no_grad_change_nothing": true, "the_budget_decides_the_route": true, "every_global_layer_takes_the_budgeted_route_at_batch_above_one": true, "dispatch_takes_only_causal_square_calls": true, "unsupported_inputs_are_refused": true, "no_compile_after_the_warm_up": true, "the_model_warm_up_compiles_the_tiled_kernels": true, "peak_is_no_higher_than_the_replaced_path": true, "the_off_switch_keeps_base_paths": true}, "metrics": {}}
-rc=0
-==================== FULL LOG kernels/test_gemma4_warm_up
-NCCL version 2.31.2+cuda13.3
-
-[2026-12-05 15:24:02] modal:6895:6895 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
-
-[2026-12-05 15:24:02] modal:6895:6895 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
-
-[2026-12-05 15:24:02] modal:6895:6895 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
-12/05/2026 15:24:02 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
-12/05/2026 15:24:02 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
-12/05/2026 15:24:02 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
-12/05/2026 15:24:02 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
-12/05/2026 15:24:02 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
-12/05/2026 15:24:02 - INFO - halo.models.attention.sdpa_flex_sliding - Registered attention 'sdpa_flex_sliding': masked causal layers (sliding windows, packed documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on matmul attention or, past its budget, tiled causal attention (packed rows: per-document mem-efficient attention), the rest on SDPA; tiled global attention on, short sliding attention off.
-[INFO|configuration_utils.py:1154] 2026-12-05 15:24:02,990 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-12/05/2026 15:24:03 - INFO - halo.models.families.gemma4 - Patched Gemma4TextAttention.forward onto the fused head-norm rotary kernels
-12/05/2026 15:24:03 - INFO - halo.models.families.gemma4 - Patched Gemma4TextDecoderLayer.forward onto the fused sandwich-norm kernels
-12/05/2026 15:24:04 - WARNING - liger_kernel.backends.registry - Backend impl 'liger_kernel.ops.backends._ascend.cross_entropy' for op 'cross_entropy' could not be imported: ImportError: cannot import name 'tanh' from 'triton.language.math' (/usr/local/lib/python3.12/dist-packages/triton/language/math.py)
-12/05/2026 15:24:27 - INFO - halo.models.attention.sdpa_flex_sliding - Compiled the sdpa_flex_sliding FlexAttention kernels of 1 call(s) (training and forward-only)
-/tmp/halo-tree/tests/gpu/kernels/test_gemma4_warm_up.py:87: FutureWarning: `torch.distributed.reduce_op` is deprecated, please use `torch.distributed.ReduceOp` instead
-  while isinstance(value, (Autotuner, Heuristics)):
-/tmp/halo-tree/tests/gpu/kernels/test_gemma4_warm_up.py:89: FutureWarning: `torch.distributed.reduce_op` is deprecated, please use `torch.distributed.ReduceOp` instead
-  if isinstance(value, JITFunction):
-[Rank 0]   step 1x96 supervised=None padded=0 num_items=False: 770.0 ms
-[Rank 0]   step 1x96 supervised=None padded=0 num_items=True: 17.6 ms
-[Rank 0]   step 1x700 supervised=None padded=0 num_items=False: 85.8 ms
-[Rank 0]   step 1x700 supervised=None padded=0 num_items=True: 19.7 ms
-[Rank 0]   step 1x1500 supervised=None padded=0 num_items=False: 90.1 ms
-[Rank 0]   step 1x1500 supervised=None padded=0 num_items=True: 19.9 ms
-[Rank 0]   step 1x2600 supervised=None padded=0 num_items=False: 103.7 ms
-[Rank 0]   step 1x2600 supervised=None padded=0 num_items=True: 21.7 ms
-[Rank 0]   step 2x300 supervised=None padded=0 num_items=False: 39.5 ms
-[Rank 0]   step 2x300 supervised=None padded=0 num_items=True: 22.7 ms
-[Rank 0]   step 3x77 supervised=None padded=20 num_items=False: 37.3 ms
-[Rank 0]   step 3x77 supervised=None padded=20 num_items=True: 15.2 ms
-[Rank 0]   step 1x700 supervised=16 padded=0 num_items=False: 19.1 ms
-[Rank 0]   step 1x700 supervised=16 padded=0 num_items=True: 18.6 ms
-[Rank 0]   step 1x700 supervised=1 padded=0 num_items=False: 18.6 ms
-[Rank 0]   step 1x700 supervised=1 padded=0 num_items=True: 18.6 ms
-[Rank 0]   PASS: no_kernel_compiles_after_the_warm_up
-[Rank 0] 
---- checks ---
-[Rank 0]   no_kernel_compiles_after_the_warm_up: PASS
-[Rank 0] 
-RESULT: PASS
-__HALO_TEST_RESULT__ {"status": "pass", "checks": {"no_kernel_compiles_after_the_warm_up": true}, "metrics": {}}
-rc=0
-==================== FULL LOG kernels/test_score_softmax
-NCCL version 2.31.2+cuda13.3
-
-[2026-12-05 15:24:47] modal:7198:7198 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
-
-[2026-12-05 15:24:47] modal:7198:7198 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
-
-[2026-12-05 15:24:47] modal:7198:7198 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
-12/05/2026 15:24:47 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
-12/05/2026 15:24:47 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
-12/05/2026 15:24:47 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
-[Rank 0]   PASS: the_self_check_passes_on_this_gpu
-[Rank 0]   PASS: gemma4_global_layers_are_unfused_bit_for_bit
-[Rank 0]   PASS: masked_and_scaled_calls_are_unfused_bit_for_bit
-[Rank 0]   PASS: unsupported_calls_stay_unfused
-peak per call (fwd+bwd, 2k x1): fused 0.570 GiB, unfused 1.039 GiB
-[Rank 0]   PASS: saved_bytes_and_peak_memory
+[2026-12-06 16:51:41] modal:332:332 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+12/06/2026 16:51:41 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
+12/06/2026 16:51:41 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
+12/06/2026 16:51:41 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
+[Rank 0]   PASS: bits_match_torch_at_the_rows_shapes
+[Rank 0]   PASS: other_dtypes_match_torch
+[Rank 0]   PASS: fp32_sums_are_torchs_before_rounding
+[Rank 0]   PASS: the_callers_weight_gradients_are_torchs
+12/06/2026 16:54:12 - WARNING - halo.kernels.rms_norm_weight_grad - The RMSNorm weight-gradient kernel's torch.float32 bits differ from torch's on cuda:0 at width 384: those norms keep torch's weight-gradient kernel, exact and slower.
 [Rank 0]   PASS: a_wrong_kernel_fails_the_self_check
-[Rank 0]   PASS: no_compile_after_the_self_check
+[Rank 0]   PASS: repeated_and_side_stream_launches_stay_exact
+[Rank 0]   PASS: the_warm_up_compiles_every_binary_a_step_runs
 [Rank 0] 
 --- checks ---
-[Rank 0]   the_self_check_passes_on_this_gpu: PASS
-[Rank 0]   gemma4_global_layers_are_unfused_bit_for_bit: PASS
-[Rank 0]   masked_and_scaled_calls_are_unfused_bit_for_bit: PASS
-[Rank 0]   unsupported_calls_stay_unfused: PASS
-[Rank 0]   saved_bytes_and_peak_memory: PASS
+[Rank 0]   bits_match_torch_at_the_rows_shapes: PASS
+[Rank 0]   other_dtypes_match_torch: PASS
+[Rank 0]   fp32_sums_are_torchs_before_rounding: PASS
+[Rank 0]   the_callers_weight_gradients_are_torchs: PASS
 [Rank 0]   a_wrong_kernel_fails_the_self_check: PASS
-[Rank 0]   no_compile_after_the_self_check: PASS
+[Rank 0]   repeated_and_side_stream_launches_stay_exact: PASS
+[Rank 0]   the_warm_up_compiles_every_binary_a_step_runs: PASS
 [Rank 0] 
 RESULT: PASS
-__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_self_check_passes_on_this_gpu": true, "gemma4_global_layers_are_unfused_bit_for_bit": true, "masked_and_scaled_calls_are_unfused_bit_for_bit": true, "unsupported_calls_stay_unfused": true, "saved_bytes_and_peak_memory": true, "a_wrong_kernel_fails_the_self_check": true, "no_compile_after_the_self_check": true}, "metrics": {}}
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"bits_match_torch_at_the_rows_shapes": true, "other_dtypes_match_torch": true, "fp32_sums_are_torchs_before_rounding": true, "the_callers_weight_gradients_are_torchs": true, "a_wrong_kernel_fails_the_self_check": true, "repeated_and_side_stream_launches_stay_exact": true, "the_warm_up_compiles_every_binary_a_step_runs": true}, "metrics": {}}
 rc=0
-==================== FULL LOG kernels/test_softcapped_cross_entropy
+==================== FULL LOG kernels/test_index_gather
 NCCL version 2.31.2+cuda13.3
 
-[2026-12-05 15:24:50] modal:7195:7195 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+[2026-12-06 16:51:01] modal:151:151 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
 
-[2026-12-05 15:24:50] modal:7195:7195 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+[2026-12-06 16:51:01] modal:151:151 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
 
-[2026-12-05 15:24:50] modal:7195:7195 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
-12/05/2026 15:24:50 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
-12/05/2026 15:24:50 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
-12/05/2026 15:24:50 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
-12/05/2026 15:24:51 - WARNING - liger_kernel.backends.registry - Backend impl 'liger_kernel.ops.backends._ascend.cross_entropy' for op 'cross_entropy' could not be imported: ImportError: cannot import name 'tanh' from 'triton.language.math' (/usr/local/lib/python3.12/dist-packages/triton/language/math.py)
-[Rank 0]   PASS: the_self_check_passes_on_this_gpu
-[Rank 0]   PASS: the_release_head_is_the_stock_head_bit_for_bit
+[2026-12-06 16:51:01] modal:151:151 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+12/06/2026 16:51:01 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
+12/06/2026 16:51:01 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
+12/06/2026 16:51:01 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
+[Rank 0]   PASS: bits_match_torch_at_the_routers_shapes
+[Rank 0]   PASS: entry_counts_past_a_byte_key_match_torch
+[Rank 0]   PASS: fp32_sums_are_torchs_lanes_and_tree
+12/06/2026 16:51:07 - WARNING - halo.models.families.gemma4 - Gemma4TextRouter runs upstream's norm and scale where router.norm runs Gemma4RMSNorm's own arithmetic, not torch's fused weightless RMSNorm (use_liger_kernel), which the router input kernel reproduces bit for bit
+[Rank 0]   PASS: the_routers_outputs_and_gradients_are_upstreams
+12/06/2026 16:51:08 - WARNING - halo.kernels.index_gather - The index-gather backward's torch.float32 bits differ from torch's on cuda:0 for 96 entries: that gather keeps torch's backward, exact and slower.
 [Rank 0]   PASS: a_wrong_kernel_fails_the_self_check
-[INFO|configuration_utils.py:1154] 2026-12-05 15:24:56,568 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-[INFO|configuration_utils.py:1154] 2026-12-05 15:24:56,593 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-[WARNING|configuration_gemma4.py:196] 2026-12-05 15:24:59,858 >> Last layer must use `full_attention`, but got `sliding_attention`. Forcing last layer to `full_attention`.
-[INFO|configuration_utils.py:1154] 2026-12-05 15:24:59,861 >> Generate config GenerationConfig {
-  "output_attentions": false,
-  "output_hidden_states": false
-}
-
-[WARNING|configuration_gemma4.py:196] 2026-12-05 15:24:59,874 >> Last layer must use `full_attention`, but got `sliding_attention`. Forcing last layer to `full_attention`.
-[INFO|configuration_utils.py:1154] 2026-12-05 15:24:59,876 >> Generate config GenerationConfig {
-  "output_attentions": false,
-  "output_hidden_states": false
-}
-
-[Rank 0]   PASS: a_bound_model_is_its_own_forward_bit_for_bit
+[Rank 0]   PASS: the_warm_up_compiles_every_binary_a_step_runs
 [Rank 0] 
 --- checks ---
-[Rank 0]   the_self_check_passes_on_this_gpu: PASS
-[Rank 0]   the_release_head_is_the_stock_head_bit_for_bit: PASS
+[Rank 0]   bits_match_torch_at_the_routers_shapes: PASS
+[Rank 0]   entry_counts_past_a_byte_key_match_torch: PASS
+[Rank 0]   fp32_sums_are_torchs_lanes_and_tree: PASS
+[Rank 0]   the_routers_outputs_and_gradients_are_upstreams: PASS
 [Rank 0]   a_wrong_kernel_fails_the_self_check: PASS
-[Rank 0]   a_bound_model_is_its_own_forward_bit_for_bit: PASS
+[Rank 0]   the_warm_up_compiles_every_binary_a_step_runs: PASS
 [Rank 0] 
 RESULT: PASS
-__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_self_check_passes_on_this_gpu": true, "the_release_head_is_the_stock_head_bit_for_bit": true, "a_wrong_kernel_fails_the_self_check": true, "a_bound_model_is_its_own_forward_bit_for_bit": true}, "metrics": {}}
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"bits_match_torch_at_the_routers_shapes": true, "entry_counts_past_a_byte_key_match_torch": true, "fp32_sums_are_torchs_lanes_and_tree": true, "the_routers_outputs_and_gradients_are_upstreams": true, "a_wrong_kernel_fails_the_self_check": true, "the_warm_up_compiles_every_binary_a_step_runs": true}, "metrics": {}}
+rc=0
+==================== FULL LOG kernels/test_router_input_norm
+NCCL version 2.31.2+cuda13.3
+
+[2026-12-06 16:51:43] modal:335:335 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+
+[2026-12-06 16:51:43] modal:335:335 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+
+[2026-12-06 16:51:43] modal:335:335 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+12/06/2026 16:51:43 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
+12/06/2026 16:51:43 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
+12/06/2026 16:51:43 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
+[Rank 0]   PASS: bits_match_upstream_at_the_routers_shapes
+[Rank 0]   PASS: a_negated_zero_is_torchs
+[Rank 0]   PASS: the_patched_router_is_upstreams
+12/06/2026 16:51:49 - WARNING - halo.models.families.gemma4 - Gemma4TextRouter runs upstream's norm and scale on the 1 routers of this form: the router input kernel's output differs from upstream's on cuda:0 in torch.bfloat16 at width 2816. Training proceeds bit for bit with upstream on them, without the kernel's speed.
+[Rank 0]   PASS: a_wrong_kernel_fails_the_self_check
+[Rank 0]   PASS: the_warm_up_compiles_every_binary_a_step_runs
+[Rank 0] 
+--- checks ---
+[Rank 0]   bits_match_upstream_at_the_routers_shapes: PASS
+[Rank 0]   a_negated_zero_is_torchs: PASS
+[Rank 0]   the_patched_router_is_upstreams: PASS
+[Rank 0]   a_wrong_kernel_fails_the_self_check: PASS
+[Rank 0]   the_warm_up_compiles_every_binary_a_step_runs: PASS
+[Rank 0] 
+RESULT: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"bits_match_upstream_at_the_routers_shapes": true, "a_negated_zero_is_torchs": true, "the_patched_router_is_upstreams": true, "a_wrong_kernel_fails_the_self_check": true, "the_warm_up_compiles_every_binary_a_step_runs": true}, "metrics": {}}
+rc=0
+==================== FULL LOG kernels/test_sandwich_norms
+NCCL version 2.31.2+cuda13.3
+
+[2026-12-06 16:55:02] modal:471:471 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+
+[2026-12-06 16:55:02] modal:471:471 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+
+[2026-12-06 16:55:02] modal:471:471 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+12/06/2026 16:55:02 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
+12/06/2026 16:55:02 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
+12/06/2026 16:55:02 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
+12/06/2026 16:55:02 - INFO - halo.models.families.gemma4 - Patched Gemma4TextAttention.forward onto the fused head-norm rotary kernels
+12/06/2026 16:55:02 - INFO - halo.models.families.gemma4 - Patched Gemma4TextDecoderLayer.forward onto the fused sandwich-norm kernels
+12/06/2026 16:55:02 - INFO - halo.models.families.gemma4 - Patched Gemma4TextRouter.forward onto the router input and per-expert scale gather kernels
+[Rank 0]   PASS: the_layer_is_upstreams_bit_for_bit
+[Rank 0]   PASS: zero_rows_keep_torchs_signed_zeros
+[Rank 0]   PASS: frozen_norms_are_upstreams_bit_for_bit
+[Rank 0]   PASS: fp32_is_upstreams_bit_for_bit
+[Rank 0]   PASS: a_wrong_kernel_fails
+[Rank 0]   PASS: the_warm_up_compiles_every_binary_a_step_runs
+[Rank 0]   PASS: the_self_check_passes_every_form_on_this_gpu
+[Rank 0] 
+--- checks ---
+[Rank 0]   the_layer_is_upstreams_bit_for_bit: PASS
+[Rank 0]   zero_rows_keep_torchs_signed_zeros: PASS
+[Rank 0]   frozen_norms_are_upstreams_bit_for_bit: PASS
+[Rank 0]   fp32_is_upstreams_bit_for_bit: PASS
+[Rank 0]   a_wrong_kernel_fails: PASS
+[Rank 0]   the_warm_up_compiles_every_binary_a_step_runs: PASS
+[Rank 0]   the_self_check_passes_every_form_on_this_gpu: PASS
+[Rank 0] 
+RESULT: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_layer_is_upstreams_bit_for_bit": true, "zero_rows_keep_torchs_signed_zeros": true, "frozen_norms_are_upstreams_bit_for_bit": true, "fp32_is_upstreams_bit_for_bit": true, "a_wrong_kernel_fails": true, "the_warm_up_compiles_every_binary_a_step_runs": true, "the_self_check_passes_every_form_on_this_gpu": true}, "metrics": {}}
 rc=0
 ==================== FULL LOG kernels/test_head_norm_rotary
 NCCL version 2.31.2+cuda13.3
 
-[2026-12-05 15:22:24] modal:6613:6613 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+[2026-12-06 16:55:49] modal:602:602 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
 
-[2026-12-05 15:22:24] modal:6613:6613 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+[2026-12-06 16:55:49] modal:602:602 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
 
-[2026-12-05 15:22:24] modal:6613:6613 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
-12/05/2026 15:22:24 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
-12/05/2026 15:22:24 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
-12/05/2026 15:22:24 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
-12/05/2026 15:22:24 - INFO - halo.models.families.gemma4 - Patched Gemma4TextAttention.forward onto the fused head-norm rotary kernels
-12/05/2026 15:22:24 - INFO - halo.models.families.gemma4 - Patched Gemma4TextDecoderLayer.forward onto the fused sandwich-norm kernels
+[2026-12-06 16:55:49] modal:602:602 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+12/06/2026 16:55:50 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
+12/06/2026 16:55:50 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
+12/06/2026 16:55:50 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
+12/06/2026 16:55:50 - INFO - halo.models.families.gemma4 - Patched Gemma4TextAttention.forward onto the fused head-norm rotary kernels
+12/06/2026 16:55:50 - INFO - halo.models.families.gemma4 - Patched Gemma4TextDecoderLayer.forward onto the fused sandwich-norm kernels
+12/06/2026 16:55:50 - INFO - halo.models.families.gemma4 - Patched Gemma4TextRouter.forward onto the router input and per-expert scale gather kernels
 [Rank 0]   PASS: the_norm_matches_torchs_fused_rms_norm_and_its_rstd
 [Rank 0]   PASS: bf16_is_upstreams_bit_for_bit
 [Rank 0]   PASS: every_dtype_pair_is_upstreams_bit_for_bit
+[Rank 0]   PASS: zero_rows_keep_torchs_signed_zeros
 [Rank 0]   PASS: outputs_are_head_major_and_take_strided_cotangents
 [Rank 0]   PASS: a_frozen_weight_takes_no_gradient
 [Rank 0]   PASS: a_wrong_kernel_fails
 [Rank 0]   PASS: the_warm_up_compiles_every_binary_a_step_runs
-[INFO|configuration_utils.py:1154] 2026-12-05 15:22:38,504 >> Generate config GenerationConfig {
+[INFO|configuration_utils.py:1154] 2026-12-06 16:56:33,839 >> Generate config GenerationConfig {
   "bos_token_id": 2,
   "eos_token_id": 1,
   "output_attentions": false,
@@ -480,8 +211,8 @@ NCCL version 2.31.2+cuda13.3
   "use_cache": true
 }
 
-12/05/2026 15:22:38 - WARNING - halo.models.families.gemma4 - Gemma4TextDecoderLayer runs upstream's forward where the layer is dense or takes per-layer inputs, a layout the sandwich kernels do not cover
-[INFO|configuration_utils.py:1154] 2026-12-05 15:22:39,058 >> Generate config GenerationConfig {
+12/06/2026 16:56:34 - WARNING - halo.models.families.gemma4 - Gemma4TextDecoderLayer runs upstream's forward where the layer is dense or takes per-layer inputs, a layout the sandwich kernels do not cover
+[INFO|configuration_utils.py:1154] 2026-12-06 16:56:34,447 >> Generate config GenerationConfig {
   "bos_token_id": 2,
   "eos_token_id": 1,
   "output_attentions": false,
@@ -491,7 +222,7 @@ NCCL version 2.31.2+cuda13.3
 }
 
 [Rank 0]   PASS: model_is_upstreams_bit_for_bit
-[INFO|configuration_utils.py:1154] 2026-12-05 15:22:39,386 >> Generate config GenerationConfig {
+[INFO|configuration_utils.py:1154] 2026-12-06 16:56:34,703 >> Generate config GenerationConfig {
   "bos_token_id": 2,
   "eos_token_id": 1,
   "output_attentions": false,
@@ -502,9 +233,9 @@ NCCL version 2.31.2+cuda13.3
 
 /usr/local/lib/python3.12/dist-packages/transformers/modeling_utils.py:3204: FutureWarning: `gradient_checkpointing_enable` is deprecated and will be removed in v6. Use `activation_checkpointing_enable` instead.
   warnings.warn(
-[WARNING|logging.py:340] 2026-12-05 15:22:39,414 >> `use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`.
+[WARNING|logging.py:340] 2026-12-06 16:56:34,733 >> `use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`.
 [Rank 0]   PASS: frozen_norms_and_recompute_are_upstreams_bit_for_bit
-[INFO|configuration_utils.py:1154] 2026-12-05 15:22:39,454 >> Generate config GenerationConfig {
+[INFO|configuration_utils.py:1154] 2026-12-06 16:56:34,773 >> Generate config GenerationConfig {
   "bos_token_id": 2,
   "eos_token_id": 1,
   "output_attentions": false,
@@ -514,7 +245,7 @@ NCCL version 2.31.2+cuda13.3
 }
 
 [Rank 0]   PASS: autocast_over_fp32_parameters_is_upstreams_bit_for_bit
-[INFO|configuration_utils.py:1154] 2026-12-05 15:22:39,565 >> Generate config GenerationConfig {
+[INFO|configuration_utils.py:1154] 2026-12-06 16:56:34,886 >> Generate config GenerationConfig {
   "bos_token_id": 2,
   "eos_token_id": 1,
   "output_attentions": false,
@@ -524,7 +255,7 @@ NCCL version 2.31.2+cuda13.3
 }
 
 [Rank 0]   PASS: the_model_warm_up_covers_its_attention
-[INFO|configuration_utils.py:1154] 2026-12-05 15:22:39,624 >> Generate config GenerationConfig {
+[INFO|configuration_utils.py:1154] 2026-12-06 16:56:34,948 >> Generate config GenerationConfig {
   "bos_token_id": 2,
   "eos_token_id": 1,
   "output_attentions": false,
@@ -533,7 +264,7 @@ NCCL version 2.31.2+cuda13.3
   "use_cache": true
 }
 
-[INFO|configuration_utils.py:1154] 2026-12-05 15:22:46,434 >> Generate config GenerationConfig {
+[INFO|configuration_utils.py:1154] 2026-12-06 16:56:42,207 >> Generate config GenerationConfig {
   "bos_token_id": 2,
   "eos_token_id": 1,
   "output_attentions": false,
@@ -542,7 +273,7 @@ NCCL version 2.31.2+cuda13.3
   "use_cache": true
 }
 
-[INFO|configuration_utils.py:1154] 2026-12-05 15:22:46,458 >> Generate config GenerationConfig {
+[INFO|configuration_utils.py:1154] 2026-12-06 16:56:42,235 >> Generate config GenerationConfig {
   "bos_token_id": 2,
   "eos_token_id": 1,
   "output_attentions": false,
@@ -552,7 +283,7 @@ NCCL version 2.31.2+cuda13.3
 }
 
 [Rank 0]   PASS: the_self_check_passes_every_form_on_this_gpu
-[INFO|configuration_utils.py:1154] 2026-12-05 15:22:50,857 >> Generate config GenerationConfig {
+[INFO|configuration_utils.py:1154] 2026-12-06 16:57:02,330 >> Generate config GenerationConfig {
   "bos_token_id": 2,
   "eos_token_id": 1,
   "output_attentions": false,
@@ -567,6 +298,7 @@ NCCL version 2.31.2+cuda13.3
 [Rank 0]   the_norm_matches_torchs_fused_rms_norm_and_its_rstd: PASS
 [Rank 0]   bf16_is_upstreams_bit_for_bit: PASS
 [Rank 0]   every_dtype_pair_is_upstreams_bit_for_bit: PASS
+[Rank 0]   zero_rows_keep_torchs_signed_zeros: PASS
 [Rank 0]   outputs_are_head_major_and_take_strided_cotangents: PASS
 [Rank 0]   a_frozen_weight_takes_no_gradient: PASS
 [Rank 0]   a_wrong_kernel_fails: PASS
@@ -579,254 +311,78 @@ NCCL version 2.31.2+cuda13.3
 [Rank 0]   the_model_warm_up_covers_fp32_parameters_under_autocast: PASS
 [Rank 0] 
 RESULT: PASS
-__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_norm_matches_torchs_fused_rms_norm_and_its_rstd": true, "bf16_is_upstreams_bit_for_bit": true, "every_dtype_pair_is_upstreams_bit_for_bit": true, "outputs_are_head_major_and_take_strided_cotangents": true, "a_frozen_weight_takes_no_gradient": true, "a_wrong_kernel_fails": true, "the_warm_up_compiles_every_binary_a_step_runs": true, "model_is_upstreams_bit_for_bit": true, "frozen_norms_and_recompute_are_upstreams_bit_for_bit": true, "autocast_over_fp32_parameters_is_upstreams_bit_for_bit": true, "the_model_warm_up_covers_its_attention": tr
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_norm_matches_torchs_fused_rms_norm_and_its_rstd": true, "bf16_is_upstreams_bit_for_bit": true, "every_dtype_pair_is_upstreams_bit_for_bit": true, "zero_rows_keep_torchs_signed_zeros": true, "outputs_are_head_major_and_take_strided_cotangents": true, "a_frozen_weight_takes_no_gradient": true, "a_wrong_kernel_fails": true, "the_warm_up_compiles_every_binary_a_step_runs": true, "model_is_upstreams_bit_for_bit": true, "frozen_norms_and_recompute_are_upstreams_bit_for_bit": true, "autocast_over_fp32_parameters_is_upstreams_bit_for_bit": true, 
 rc=0
-==================== FULL LOG kernels/test_sandwich_norms
+==================== FULL LOG kernels/test_gemma4_warm_up
 NCCL version 2.31.2+cuda13.3
 
-[2026-12-05 15:23:09] modal:6782:6782 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+[2026-12-06 16:57:22] modal:750:750 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
 
-[2026-12-05 15:23:09] modal:6782:6782 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+[2026-12-06 16:57:22] modal:750:750 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
 
-[2026-12-05 15:23:09] modal:6782:6782 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
-12/05/2026 15:23:09 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
-12/05/2026 15:23:09 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
-12/05/2026 15:23:09 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
-12/05/2026 15:23:09 - INFO - halo.models.families.gemma4 - Patched Gemma4TextAttention.forward onto the fused head-norm rotary kernels
-12/05/2026 15:23:09 - INFO - halo.models.families.gemma4 - Patched Gemma4TextDecoderLayer.forward onto the fused sandwich-norm kernels
-[Rank 0]   PASS: the_layer_is_upstreams_bit_for_bit
-[Rank 0]   PASS: frozen_norms_are_upstreams_bit_for_bit
-[Rank 0]   PASS: fp32_is_upstreams_bit_for_bit
-[Rank 0]   PASS: a_wrong_kernel_fails
-[Rank 0]   PASS: the_warm_up_compiles_every_binary_a_step_runs
-[Rank 0]   PASS: the_self_check_passes_every_form_on_this_gpu
+[2026-12-06 16:57:22] modal:750:750 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+12/06/2026 16:57:22 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
+12/06/2026 16:57:22 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
+12/06/2026 16:57:22 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
+12/06/2026 16:57:23 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
+12/06/2026 16:57:23 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
+12/06/2026 16:57:23 - INFO - halo.models.attention.sdpa_flex_sliding - Registered attention 'sdpa_flex_sliding': masked causal layers (sliding windows, packed documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on matmul attention or, past its budget, tiled causal attention (packed rows: per-document mem-efficient attention), the rest on SDPA; tiled global attention on, short sliding attention off.
+[INFO|configuration_utils.py:1154] 2026-12-06 16:57:23,020 >> Generate config GenerationConfig {
+  "bos_token_id": 2,
+  "eos_token_id": 1,
+  "output_attentions": false,
+  "output_hidden_states": false,
+  "pad_token_id": 0,
+  "use_cache": true
+}
+
+12/06/2026 16:57:23 - INFO - halo.models.families.gemma4 - Patched Gemma4TextAttention.forward onto the fused head-norm rotary kernels
+12/06/2026 16:57:23 - INFO - halo.models.families.gemma4 - Patched Gemma4TextDecoderLayer.forward onto the fused sandwich-norm kernels
+12/06/2026 16:57:23 - INFO - halo.models.families.gemma4 - Patched Gemma4TextRouter.forward onto the router input and per-expert scale gather kernels
+12/06/2026 16:57:24 - WARNING - liger_kernel.backends.registry - Backend impl 'liger_kernel.ops.backends._ascend.cross_entropy' for op 'cross_entropy' could not be imported: ImportError: cannot import name 'tanh' from 'triton.language.math' (/usr/local/lib/python3.12/dist-packages/triton/language/math.py)
+12/06/2026 16:57:49 - INFO - halo.models.attention.sdpa_flex_sliding - Compiled the sdpa_flex_sliding FlexAttention kernels of 1 call(s) (training and forward-only)
+/tmp/halo-tree/tests/gpu/kernels/test_gemma4_warm_up.py:98: FutureWarning: `torch.distributed.reduce_op` is deprecated, please use `torch.distributed.ReduceOp` instead
+  while isinstance(value, (Autotuner, Heuristics)):
+/tmp/halo-tree/tests/gpu/kernels/test_gemma4_warm_up.py:100: FutureWarning: `torch.distributed.reduce_op` is deprecated, please use `torch.distributed.ReduceOp` instead
+  if isinstance(value, JITFunction):
+[Rank 0]   step 1x96 supervised=None padded=0 num_items=False: 604.0 ms
+[Rank 0]   step 1x96 supervised=None padded=0 num_items=True: 17.3 ms
+[Rank 0]   step 1x700 supervised=None padded=0 num_items=False: 113.4 ms
+[Rank 0]   step 1x700 supervised=None padded=0 num_items=True: 21.4 ms
+[Rank 0]   step 1x1500 supervised=None padded=0 num_items=False: 93.2 ms
+[Rank 0]   step 1x1500 supervised=None padded=0 num_items=True: 21.6 ms
+[Rank 0]   step 1x2600 supervised=None padded=0 num_items=False: 59.5 ms
+[Rank 0]   step 1x2600 supervised=None padded=0 num_items=True: 22.1 ms
+[Rank 0]   step 2x300 supervised=None padded=0 num_items=False: 41.1 ms
+[Rank 0]   step 2x300 supervised=None padded=0 num_items=True: 22.8 ms
+[Rank 0]   step 3x77 supervised=None padded=20 num_items=False: 37.0 ms
+[Rank 0]   step 3x77 supervised=None padded=20 num_items=True: 16.4 ms
+[Rank 0]   step 1x700 supervised=16 padded=0 num_items=False: 20.2 ms
+[Rank 0]   step 1x700 supervised=16 padded=0 num_items=True: 20.2 ms
+[Rank 0]   step 1x700 supervised=1 padded=0 num_items=False: 19.9 ms
+[Rank 0]   step 1x700 supervised=1 padded=0 num_items=True: 20.5 ms
+[Rank 0]   PASS: no_kernel_compiles_after_the_warm_up
 [Rank 0] 
 --- checks ---
-[Rank 0]   the_layer_is_upstreams_bit_for_bit: PASS
-[Rank 0]   frozen_norms_are_upstreams_bit_for_bit: PASS
-[Rank 0]   fp32_is_upstreams_bit_for_bit: PASS
-[Rank 0]   a_wrong_kernel_fails: PASS
-[Rank 0]   the_warm_up_compiles_every_binary_a_step_runs: PASS
-[Rank 0]   the_self_check_passes_every_form_on_this_gpu: PASS
+[Rank 0]   no_kernel_compiles_after_the_warm_up: PASS
 [Rank 0] 
 RESULT: PASS
-__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_layer_is_upstreams_bit_for_bit": true, "frozen_norms_are_upstreams_bit_for_bit": true, "fp32_is_upstreams_bit_for_bit": true, "a_wrong_kernel_fails": true, "the_warm_up_compiles_every_binary_a_step_runs": true, "the_self_check_passes_every_form_on_this_gpu": true}, "metrics": {}}
-rc=0
-==================== FULL LOG kernels/test_sdpa_flex_sliding
-
-This will allow you to use print statements or breakpoints. Note: This doesn't work with the backwards pass and may produce incorrect results.
-  _warn_once(
-[Rank 0]   PASS: flex_sliding_wiring_matches_sdpa[[100, 7, 45]]
-12/05/2026 15:25:24 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
-12/05/2026 15:25:24 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:24,806 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:24,823 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-[Rank 0]   PASS: flex_sliding_wiring_matches_sdpa[[150]]
-[Rank 0]   PASS: compiled_flex_kernel_matches_fp64_reference
-[Rank 0]   PASS: tuned_tiles_match_sdpa_at_gemma4_shapes
-12/05/2026 15:25:43 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
-12/05/2026 15:25:43 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:43,109 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:43,564 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:43,903 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-[Rank 0]   PASS: bf16_model_error_is_within_the_sdpa_noise_floor
-12/05/2026 15:25:56 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
-12/05/2026 15:25:56 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:56,980 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:57,116 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-[Rank 0]   PASS: global_layers_leave_matmul_past_the_budget
-[Rank 0]   PASS: global_logits_stay_fp32_at_gemma4_scale
-[Rank 0]   PASS: global_matmul_saves_the_budgeted_bytes
-[Rank 0]   PASS: global_layers_without_a_mask_attend_as_sdpa
-[Rank 0]   PASS: global_score_gemm_follows_autocast
-[Rank 0]   PASS: bidirectional_modules_keep_sdpa
-[Rank 0]   PASS: block_masks_live_and_die_with_their_mask
-[Rank 0]   PASS: building_block_masks_holds_no_copy_of_the_mask
-[Rank 0]   PASS: a_mask_with_a_non_contiguous_row_keeps_sdpa
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:58,579 >> Generate config GenerationConfig {
-  "bos_token_id": 1,
-  "eos_token_id": 2,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "use_cache": true
-}
-
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:58,637 >> Generate config GenerationConfig {
-  "bos_token_id": 1,
-  "eos_token_id": 2,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "use_cache": true
-}
-
-[Rank 0]   PASS: a_non_gemma_sliding_model_matches_sdpa[[100, 7, 45]]
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:59,118 >> Generate config GenerationConfig {
-  "bos_token_id": 1,
-  "eos_token_id": 2,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "use_cache": true
-}
-
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:59,124 >> Generate config GenerationConfig {
-  "bos_token_id": 1,
-  "eos_token_id": 2,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "use_cache": true
-}
-
-[Rank 0]   PASS: a_non_gemma_sliding_model_matches_sdpa[[150]]
-[Rank 0]   PASS: a_call_carrying_attention_sinks_keeps_sdpa
-[Rank 0]   PASS: the_resolver_picks_sliding_and_wide_head_models
-[INFO|configuration_utils.py:1154] 2026-12-05 15:25:59,208 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-12/05/2026 15:26:22 - INFO - halo.models.attention.sdpa_flex_sliding - Compiled the sdpa_flex_sliding FlexAttention kernels of 2 call(s) (training and forward-only)
-[Rank 0]   PASS: one_warmup_serves_every_later_call
-12/05/2026 15:26:22 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
-12/05/2026 15:26:22 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
-[INFO|configuration_utils.py:1154] 2026-12-05 15:26:22,445 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-12/05/2026 15:26:24 - INFO - halo.models.attention.sdpa_flex_sliding - Compiled the sdpa_flex_sliding FlexAttention kernels of 2 call(s) (training and forward-only)
-[Rank 0]   PASS: a_warmed_gemma4_model_runs_without_compiling
-12/05/2026 15:26:24 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
-12/05/2026 15:26:24 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
-[INFO|configuration_utils.py:1154] 2026-12-05 15:26:24,819 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-12/05/2026 15:26:26 - INFO - halo.models.attention.sdpa_flex_sliding - Compiled the sdpa_flex_sliding FlexAttention kernels of 2 call(s) (training and forward-only)
-[Rank 0]   PASS: fp32_parameters_under_autocast_run_the_warmed_graphs
-[INFO|configuration_utils.py:1154] 2026-12-05 15:26:26,928 >> Generate config GenerationConfig {
-  "bos_token_id": 2,
-  "eos_token_id": 1,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "use_cache": true
-}
-
-12/05/2026 15:26:28 - INFO - halo.models.attention.sdpa_flex_sliding - Compiled the sdpa_flex_sliding FlexAttention kernels of 2 call(s) (training and forward-only)
-[Rank 0]   PASS: full_determinism_after_the_warmup_is_refused
-[Rank 0]   PASS: rows_past_46k_tokens_match_sdpa
-[Rank 0] 
---- checks ---
-[Rank 0]   flex_sliding_wiring_matches_sdpa[[100, 7, 45]]: PASS
-[Rank 0]   flex_sliding_wiring_matches_sdpa[[150]]: PASS
-[Rank 0]   compiled_flex_kernel_matches_fp64_reference: PASS
-[Rank 0]   tuned_tiles_match_sdpa_at_gemma4_shapes: PASS
-[Rank 0]   bf16_model_error_is_within_the_sdpa_noise_floor: PASS
-[Rank 0]   global_layers_leave_matmul_past_the_budget: PASS
-[Rank 0]   global_logits_stay_fp32_at_gemma4_scale: PASS
-[Rank 0]   global_matmul_saves_the_budgeted_bytes: PASS
-[Rank 0]   global_layers_without_a_mask_attend_as_sdpa: PASS
-[Rank 0]   global_score_gemm_follows_autocast: PASS
-[Rank 0]   bidirectional_modules_keep_sdpa: PASS
-[Rank 0]   block_masks_live_and_die_with_their_mask: PASS
-[Rank 0]   building_block_masks_holds_no_copy_of_the_mask: PASS
-[Rank 0]   a_mask_with_a_non_contiguous_row_keeps_sdpa: PASS
-[Rank 0]   a_non_gemma_sliding_model_matches_sdpa[[100, 7, 45]]: PASS
-[Rank 0]   a_non_gemma_sliding_model_matches_sdpa[[150]]: PASS
-[Rank 0]   a_call_carrying_attention_sinks_keeps_sdpa: PASS
-[Rank 0]   the_resolver_picks_sliding_and_wide_head_models: PASS
-[Rank 0]   one_warmup_serves_every_later_call: PASS
-[Rank 0]   a_warmed_gemma4_model_runs_without_compiling: PASS
-[Rank 0]   fp32_parameters_under_autocast_run_the_warmed_graphs: PASS
-[Rank 0]   full_determinism_after_the_warmup_is_refused: PASS
-[Rank 0]   rows_past_46k_tokens_match_sdpa: PASS
-[Rank 0] 
-RESULT: PASS
-__HALO_TEST_RESULT__ {"status": "pass", "checks": {"flex_sliding_wiring_matches_sdpa[[100, 7, 45]]": true, "flex_sliding_wiring_matches_sdpa[[150]]": true, "compiled_flex_kernel_matches_fp64_reference": true, "tuned_tiles_match_sdpa_at_gemma4_shapes": true, "bf16_model_error_is_within_the_sdpa_noise_floor": true, "global_layers_leave_matmul_past_the_budget": true, "global_logits_stay_fp32_at_gemma4_scale": true, "global_matmul_saves_the_budgeted_bytes": true, "global_layers_without_a_mask_attend_as_sdpa": true, "global_score_gemm_follows_autocast": true, "bidirectional_modules_keep_sdpa": true
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"no_kernel_compiles_after_the_warm_up": true}, "metrics": {}}
 rc=0
 ==================== FULL LOG kernels/test_short_sliding_attention
 NCCL version 2.31.2+cuda13.3
 
-[2026-12-05 15:26:59] modal:8200:8200 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+[2026-12-06 16:58:09] modal:1039:1039 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
 
-[2026-12-05 15:26:59] modal:8200:8200 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+[2026-12-06 16:58:09] modal:1039:1039 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
 
-[2026-12-05 15:26:59] modal:8200:8200 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
-12/05/2026 15:26:59 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
-12/05/2026 15:26:59 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
-12/05/2026 15:26:59 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
+[2026-12-06 16:58:09] modal:1039:1039 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+12/06/2026 16:58:09 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
+12/06/2026 16:58:09 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
+12/06/2026 16:58:09 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
 [Rank 0]   PASS: the_flash_build_is_found_on_hopper
-12/05/2026 15:26:59 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
-12/05/2026 15:26:59 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
+12/06/2026 16:58:09 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
+12/06/2026 16:58:09 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
 /usr/local/lib/python3.12/dist-packages/torch/autograd/graph.py:869: UserWarning: Attempting to run cuBLAS, but there was no current CUDA context! Attempting to set the primary context... (Triggered internally at /pytorch/aten/src/ATen/cuda/CublasHandlePool.cpp:335.)
   return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
 [Rank 0]   1023 x1 flex output: 1.43e-03, mem-efficient SDPA 1.44e-03
@@ -862,10 +418,10 @@ NCCL version 2.31.2+cuda13.3
 [Rank 0]   1024 x4 flex key grad: 5.69e-03, mem-efficient SDPA 6.16e-03
 [Rank 0]   1024 x4 flex value grad: 2.01e-03, mem-efficient SDPA 2.64e-03
 [Rank 0]   PASS: matches_fp64_within_mem_efficient_sdpa_error
-12/05/2026 15:27:10 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
-12/05/2026 15:27:10 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
-12/05/2026 15:27:10 - INFO - halo.models.attention.sdpa_flex_sliding - Registered attention 'sdpa_flex_sliding': masked causal layers (sliding windows, packed documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on matmul attention or, past its budget, tiled causal attention (packed rows: per-document mem-efficient attention), the rest on SDPA; tiled global attention on, short sliding attention on.
-[INFO|configuration_utils.py:1154] 2026-12-05 15:27:10,786 >> Generate config GenerationConfig {
+12/06/2026 16:58:21 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
+12/06/2026 16:58:21 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
+12/06/2026 16:58:21 - INFO - halo.models.attention.sdpa_flex_sliding - Registered attention 'sdpa_flex_sliding': masked causal layers (sliding windows, packed documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on matmul attention or, past its budget, tiled causal attention (packed rows: per-document mem-efficient attention), the rest on SDPA; tiled global attention on, short sliding attention on.
+[INFO|configuration_utils.py:1154] 2026-12-06 16:58:21,098 >> Generate config GenerationConfig {
   "bos_token_id": 2,
   "eos_token_id": 1,
   "output_attentions": false,
@@ -874,7 +430,7 @@ NCCL version 2.31.2+cuda13.3
   "use_cache": true
 }
 
-12/05/2026 15:27:22 - INFO - halo.models.attention.sdpa_flex_sliding - Compiled the sdpa_flex_sliding FlexAttention kernels of 1 call(s) (training and forward-only)
+12/06/2026 16:58:33 - INFO - halo.models.attention.sdpa_flex_sliding - Compiled the sdpa_flex_sliding FlexAttention kernels of 1 call(s) (training and forward-only)
 [Rank 0]   flex, 256 x1, all-ones mask: {'flash': 0, 'flex': 5}
 [Rank 0]   flex, 256 x1, no mask: {'flash': 0, 'flex': 5}
 [Rank 0]   flex, 256 x4, all-ones mask: {'flash': 0, 'flex': 5}
@@ -888,9 +444,9 @@ NCCL version 2.31.2+cuda13.3
 [Rank 0]   flex, 257 x2, all-ones mask: {'flash': 0, 'flex': 5}
 [Rank 0]   flex, 257 x2, no mask: {'flash': 0, 'flex': 5}
 [Rank 0]   PASS: a_row_as_long_as_the_window_builds_no_sliding_mask
-12/05/2026 15:27:23 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
-12/05/2026 15:27:23 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
-[INFO|configuration_utils.py:1154] 2026-12-05 15:27:23,307 >> Generate config GenerationConfig {
+12/06/2026 16:58:33 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
+12/06/2026 16:58:33 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
+[INFO|configuration_utils.py:1154] 2026-12-06 16:58:33,913 >> Generate config GenerationConfig {
   "bos_token_id": 2,
   "eos_token_id": 1,
   "output_attentions": false,
@@ -899,11 +455,11 @@ NCCL version 2.31.2+cuda13.3
   "use_cache": true
 }
 
-12/05/2026 15:27:25 - INFO - halo.models.attention.sdpa_flex_sliding - Compiled the sdpa_flex_sliding FlexAttention kernels of 1 call(s) (training and forward-only)
+12/06/2026 16:58:35 - INFO - halo.models.attention.sdpa_flex_sliding - Compiled the sdpa_flex_sliding FlexAttention kernels of 1 call(s) (training and forward-only)
 [Rank 0]   PASS: no_compile_after_the_warm_up
-12/05/2026 15:27:25 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
-12/05/2026 15:27:25 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
-[INFO|configuration_utils.py:1154] 2026-12-05 15:27:25,298 >> Generate config GenerationConfig {
+12/06/2026 16:58:35 - WARNING - halo.models.attention.backend_setup - Wide-head SDPA patch: forcing mem-efficient SDPA and use_gqa_in_sdpa=False PROCESS-GLOBALLY — every other sdpa model in this process (e.g. a frozen teacher beside a narrower-headed policy) takes the manual-KV-repeat path too (numerics identical; perf/memory only).
+12/06/2026 16:58:35 - INFO - halo.models.attention.backend_setup - Forced mem-efficient SDPA + manual KV repeat for heads wider than 256 (unlocks seq>20k by avoiding the math kernel's score matrix)
+[INFO|configuration_utils.py:1154] 2026-12-06 16:58:35,630 >> Generate config GenerationConfig {
   "bos_token_id": 2,
   "eos_token_id": 1,
   "output_attentions": false,
@@ -912,7 +468,7 @@ NCCL version 2.31.2+cuda13.3
   "use_cache": true
 }
 
-12/05/2026 15:27:25 - INFO - halo.models.attention.sdpa_flex_sliding - Compiled the sdpa_flex_sliding FlexAttention kernels of 1 call(s) (training and forward-only)
+12/06/2026 16:58:35 - INFO - halo.models.attention.sdpa_flex_sliding - Compiled the sdpa_flex_sliding FlexAttention kernels of 1 call(s) (training and forward-only)
 [Rank 0]   PASS: the_default_keeps_the_sliding_mask_and_sdpa
 [Rank 0] 
 --- checks ---
@@ -925,22 +481,226 @@ NCCL version 2.31.2+cuda13.3
 RESULT: PASS
 __HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_flash_build_is_found_on_hopper": true, "matches_fp64_within_mem_efficient_sdpa_error": true, "a_row_as_long_as_the_window_builds_no_sliding_mask": true, "no_compile_after_the_warm_up": true, "the_default_keeps_the_sliding_mask_and_sdpa": true}, "metrics": {}}
 rc=0
+==================== FULL LOG kernels/test_moe_permute
+NCCL version 2.31.2+cuda13.3
+
+[2026-12-06 16:58:53] modal:1364:1364 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+
+[2026-12-06 16:58:53] modal:1364:1364 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+
+[2026-12-06 16:58:53] modal:1364:1364 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+12/06/2026 16:58:53 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
+12/06/2026 16:58:53 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
+12/06/2026 16:58:53 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
+[Rank 0]   PASS: weighted_unpermute_matches_index_add[torch.float32-517x8x2816]
+[Rank 0]   PASS: weighted_unpermute_matches_index_add[torch.float32-64x4x100]
+[Rank 0]   PASS: weighted_unpermute_matches_index_add[torch.float32-33x8x1025]
+[Rank 0]   PASS: weighted_unpermute_matches_index_add[torch.bfloat16-517x8x2816]
+[Rank 0]   PASS: weighted_unpermute_matches_index_add[torch.bfloat16-64x4x100]
+[Rank 0]   PASS: weighted_unpermute_matches_index_add[torch.bfloat16-33x8x1025]
+[Rank 0]   PASS: weighted_unpermute_takes_strided_inputs
+[Rank 0]   PASS: weights_needing_no_grad_keep_no_expert_outputs[torch.float32]
+[Rank 0]   PASS: weights_needing_no_grad_keep_no_expert_outputs[torch.bfloat16]
+[Rank 0]   PASS: gather_reduce_sums_only_real_rows
+[Rank 0]   PASS: gather_reduce_takes_a_strided_weight
+[Rank 0]   PASS: empty_dispatch
+[Rank 0]   PASS: one_compile_serves_every_row_count
+[Rank 0]   PASS: one_backward_compile_serves_every_gradient_row_stride
+[Rank 0]   PASS: permute_copies_rows_bit_for_bit
+[Rank 0]   PASS: the_warm_up_compiles_every_permute_binary_a_receive_runs
+[Rank 0]   PASS: the_permute_binary_check_fails_with_a_contiguous_warm_up_only
+[Rank 0] 
+--- checks ---
+[Rank 0]   weighted_unpermute_matches_index_add[torch.float32-517x8x2816]: PASS
+[Rank 0]   weighted_unpermute_matches_index_add[torch.float32-64x4x100]: PASS
+[Rank 0]   weighted_unpermute_matches_index_add[torch.float32-33x8x1025]: PASS
+[Rank 0]   weighted_unpermute_matches_index_add[torch.bfloat16-517x8x2816]: PASS
+[Rank 0]   weighted_unpermute_matches_index_add[torch.bfloat16-64x4x100]: PASS
+[Rank 0]   weighted_unpermute_matches_index_add[torch.bfloat16-33x8x1025]: PASS
+[Rank 0]   weighted_unpermute_takes_strided_inputs: PASS
+[Rank 0]   weights_needing_no_grad_keep_no_expert_outputs[torch.float32]: PASS
+[Rank 0]   weights_needing_no_grad_keep_no_expert_outputs[torch.bfloat16]: PASS
+[Rank 0]   gather_reduce_sums_only_real_rows: PASS
+[Rank 0]   gather_reduce_takes_a_strided_weight: PASS
+[Rank 0]   empty_dispatch: PASS
+[Rank 0]   one_compile_serves_every_row_count: PASS
+[Rank 0]   one_backward_compile_serves_every_gradient_row_stride: PASS
+[Rank 0]   permute_copies_rows_bit_for_bit: PASS
+[Rank 0]   the_warm_up_compiles_every_permute_binary_a_receive_runs: PASS
+[Rank 0]   the_permute_binary_check_fails_with_a_contiguous_warm_up_only: PASS
+[Rank 0] 
+RESULT: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"weighted_unpermute_matches_index_add[torch.float32-517x8x2816]": true, "weighted_unpermute_matches_index_add[torch.float32-64x4x100]": true, "weighted_unpermute_matches_index_add[torch.float32-33x8x1025]": true, "weighted_unpermute_matches_index_add[torch.bfloat16-517x8x2816]": true, "weighted_unpermute_matches_index_add[torch.bfloat16-64x4x100]": true, "weighted_unpermute_matches_index_add[torch.bfloat16-33x8x1025]": true, "weighted_unpermute_takes_strided_inputs": true, "weights_needing_no_grad_keep_no_expert_outputs[torch.float32]": true, 
+rc=0
+==================== FULL LOG parallelism/ep/test_ep_sort_sync_free
+NCCL version 2.31.2+cuda13.3
+
+[2026-12-06 16:59:21] modal:1451:1451 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+
+[2026-12-06 16:59:21] modal:1451:1451 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+
+[2026-12-06 16:59:21] modal:1451:1451 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+12/06/2026 16:59:21 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
+12/06/2026 16:59:21 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
+12/06/2026 16:59:21 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
+/usr/local/lib/python3.12/dist-packages/torch/cuda/__init__.py:1270: UserWarning: Synchronization debug mode is a prototype feature and does not yet detect all synchronizing operations (Triggered internally at /pytorch/torch/csrc/cuda/Module.cpp:1003.)
+  torch._C._cuda_set_sync_debug_mode(debug_mode)
+[Rank 0] [ep1] sort ran sync-free: 2048 rows, offs=[260, 526, 780, 1028, 1280, 1548, 1796, 2048]; mismatched=[]
+[Rank 0] [ep4] sort ran sync-free: 1039 of 2048 slots local; mismatched=[]
+[Rank 0] [counting sort] gpt_oss_ep8: 303 local slots; mismatched=[]
+[Rank 0] [counting sort] qwen3_5_ep8: 301 local slots; mismatched=[]
+[Rank 0] [counting sort] top6_ep4: 555 local slots; mismatched=[]
+[Rank 0] [counting sort] qwen3_next_ep8: 290 local slots; mismatched=[]
+[Rank 0] [counting sort] ep2_128_local: 820 local slots; mismatched=[]
+[Rank 0] [counting sort] one_local_expert: 35 local slots; mismatched=[]
+[Rank 0] [counting sort] top1_ep2: 28 local slots; mismatched=[]
+[Rank 0] [counting sort] no_local_slot: 0 local slots; mismatched=[]
+[Rank 0] [counting sort] zero_tokens: 0 local slots; mismatched=[]
+[Rank 0] [counting sort] qwen3_5_ep1: 2400 local slots; mismatched=[]
+[Rank 0] [counting sort] qwen3_next_ep1: 1200 local slots; mismatched=[]
+[Rank 0] [counting sort] top1_ep1: 50 local slots; mismatched=[]
+[Rank 0] [lazy loads] []
+[Rank 0] [expert compute lazy loads] []
+[Rank 0] [expert compute lazy loads in the first receive, step-1 loads] ['first receive: gpt_oss ep2 defaults, ascending: CUDA loaded void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()() const::{lambda(float)#1}, std::array<char*, 2ul>, 4, TrivialOffsetCalculator<1, unsigned int>, TrivialOffsetCalculator<1, unsigned int>, at::native::memory::LoadWithCast<1>, at::native::memory::StoreWithCast<1> >(int, at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::oper
+[Rank 0] [expert-bias one-hot GEMM lazy loads, the known limit] ['expert-bias GEMM: gpt_oss ep2 defaults, ascending: CUDA loaded nvjet_sm103_tst_32x64_64x16_4x1_v_bz_NNN in receive 1 past the warm-up', 'expert-bias GEMM: gpt_oss ep2 defaults, descending: CUDA loaded nvjet_sm103_tst_32x64_64x16_4x1_v_bz_NNN in receive 0 past the warm-up']
+[Rank 0] [grouped GEMM lazy loads, GEMM warm-up stubbed out] []
+[Rank 0] [grouped GEMM lazy loads, GEMM warm-up at one row per expert] []
+[INFO|configuration_utils.py:1154] 2026-12-06 17:04:08,295 >> Generate config GenerationConfig {
+  "output_attentions": false,
+  "output_hidden_states": false,
+  "use_cache": true
+}
+
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config - EP Process Groups created (node-local):
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config -   - Number of EP groups: 1
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config -   - EP group ranks (rank 0): [0]
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config -   - Expert replica ranks (rank 0): [0]
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config -   - Needs expert grad sync: False
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config - EP Config (node-local): ep_size=1, ep_group_size=1, world_size=1
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config -   NVLink domains=1, GPUs/domain=1
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config -   Gradient sync: 1 ranks
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config - EP and DP work orthogonally - experts can receive tokens from any batch
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.parallelize - Patching model for EP with DeepEP (ep_size=1)
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config - EP Config finalized: ep_size=1 distribution, ep_group_size=1, 8 experts
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config -   - Global rank 0, EP rank 0: 8 experts (indices 0-7)
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config - Expert and Data Parallelism work orthogonally:
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config -   - 1 ranks total, 1 EP groups
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config -   - Each EP group has 1 ranks, 1-way expert distribution
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.config -   - All 1 ranks participate in gradient sync (DP)
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.0.mlp (Qwen3MoeSparseMoeBlock) -> EPQwen3MoELayer
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPQwen3MoELayer: 8/8 experts per EP rank, wire_width=256, top_k=2, grouped_mm=False, glu_combine=silu, fp32_router=False, fp32_experts=False
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.1.mlp (Qwen3MoeSparseMoeBlock) -> EPQwen3MoELayer
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPQwen3MoELayer: 8/8 experts per EP rank, wire_width=256, top_k=2, grouped_mm=False, glu_combine=silu, fp32_router=False, fp32_experts=False
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.2.mlp (Qwen3MoeSparseMoeBlock) -> EPQwen3MoELayer
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPQwen3MoELayer: 8/8 experts per EP rank, wire_width=256, top_k=2, grouped_mm=False, glu_combine=silu, fp32_router=False, fp32_experts=False
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.3.mlp (Qwen3MoeSparseMoeBlock) -> EPQwen3MoELayer
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPQwen3MoELayer: 8/8 experts per EP rank, wire_width=256, top_k=2, grouped_mm=False, glu_combine=silu, fp32_router=False, fp32_experts=False
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.4.mlp (Qwen3MoeSparseMoeBlock) -> EPQwen3MoELayer
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPQwen3MoELayer: 8/8 experts per EP rank, wire_width=256, top_k=2, grouped_mm=False, glu_combine=silu, fp32_router=False, fp32_experts=False
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.5.mlp (Qwen3MoeSparseMoeBlock) -> EPQwen3MoELayer
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPQwen3MoELayer: 8/8 experts per EP rank, wire_width=256, top_k=2, grouped_mm=False, glu_combine=silu, fp32_router=False, fp32_experts=False
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.6.mlp (Qwen3MoeSparseMoeBlock) -> EPQwen3MoELayer
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPQwen3MoELayer: 8/8 experts per EP rank, wire_width=256, top_k=2, grouped_mm=False, glu_combine=silu, fp32_router=False, fp32_experts=False
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.parallelize - Patched model.layers.7.mlp (Qwen3MoeSparseMoeBlock) -> EPQwen3MoELayer
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.deepep.dispatcher - DeepEPDispatcher (noop): all experts local, ep_size=1
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.moe_layer.layer - EPQwen3MoELayer: 8/8 experts per EP rank, wire_width=256, top_k=2, grouped_mm=False, glu_combine=silu, fp32_router=False, fp32_experts=False
+12/06/2026 17:04:08 - INFO - halo.distributed.expert_parallel.parallelize - Patched 8 MoE layers for EP with DeepEP
+[Rank 0] [loop] qwen3_moe: counts=(148, 125, 134, 127, 132, 119, 100, 138); {'loop_runs_the_loop': True, 'loop_every_expert_received': True, 'loop_sync_free': True, 'loop_where_loop_is_deterministic': True, 'loop_equals_where_loop_bitwise': True, 'loop_where_loop_trips_the_detector': True}
+[Rank 0] 
+--- checks ---
+[Rank 0]   ep1_runs_the_counting_sort: PASS
+[Rank 0]   ep1_sort_equals_torch_construction_bitwise: PASS
+[Rank 0]   ep1_offsets_match_reference: PASS
+[Rank 0]   ep1_every_slot_lands_in_an_expert: PASS
+[Rank 0]   ep1_sorted_index_covers_every_slot: PASS
+[Rank 0]   ep1_sorted_weights_cover_every_slot: PASS
+[Rank 0]   ep4_padding_present: PASS
+[Rank 0]   ep4_sort_equals_nonzero_sort_bitwise: PASS
+[Rank 0]   ep4_runs_the_counting_sort: PASS
+[Rank 0]   ep4_nonzero_sort_trips_the_detector: PASS
+[Rank 0]   gpt_oss_ep8_sync_free: PASS
+[Rank 0]   gpt_oss_ep8_equals_torch_construction_bitwise: PASS
+[Rank 0]   gpt_oss_ep8_compiles_nothing_past_the_warm_up: PASS
+[Rank 0]   qwen3_5_ep8_sync_free: PASS
+[Rank 0]   qwen3_5_ep8_equals_torch_construction_bitwise: PASS
+[Rank 0]   qwen3_5_ep8_compiles_nothing_past_the_warm_up: PASS
+[Rank 0]   top6_ep4_sync_free: PASS
+[Rank 0]   top6_ep4_equals_torch_construction_bitwise: PASS
+[Rank 0]   top6_ep4_compiles_nothing_past_the_warm_up: PASS
+[Rank 0]   qwen3_next_ep8_sync_free: PASS
+[Rank 0]   qwen3_next_ep8_equals_torch_construction_bitwise: PASS
+[Rank 0]   qwen3_next_ep8_compiles_nothing_past_the_warm_up: PASS
+[Rank 0]   ep2_128_local_sync_free: PASS
+[Rank 0]   ep2_128_local_equals_torch_construction_bitwise: PASS
+[Rank 0]   ep2_128_local_compiles_nothing_past_the_warm_up: PASS
+[Rank 0]   one_local_expert_sync_free: PASS
+[Rank 0]   one_local_expert_equals_torch_construction_bitwise: PASS
+[Rank 0]   one_local_expert_compiles_nothing_past_the_warm_up: PASS
+[Rank 0]   top1_ep2_sync_free: PASS
+[Rank 0]   top1_ep2_equals_torch_construction_bitwise: PASS
+[Rank 0]   top1_ep2_compiles_nothing_past_the_warm_up: PASS
+[Rank 0]   no_local_slot_sync_free: PASS
+[Rank 0]   no_local_slot_equals_torch_construction_bitwise: PASS
+[Rank 0]   no_local_slot_compiles_nothing_past_the_warm_up: PASS
+[Rank 0]   zero_tokens_sync_free: PASS
+[Rank 0]   zero_tokens_equals_torch_construction_bitwise: PASS
+[Rank 0]   zero_tokens_compiles_nothing_past_the_warm_up: PASS
+[Rank 0]   qwen3_5_ep1_sync_free: PASS
+[Rank 0]   qwen3_5_ep1_equals_torch_construction_bitwise: PASS
+[Rank 0]   qwen3_5_ep1_compiles_nothing_past_the_warm_up: PASS
+[Rank 0]   qwen3_next_ep1_sync_free: PASS
+[Rank 0]   qwen3_next_ep1_equals_torch_construction_bitwise: PASS
+[Rank 0]   qwen3_next_ep1_compiles_nothing_past_the_warm_up: PASS
+[Rank 0]   top1_ep1_sync_free: PASS
+[Rank 0]   top1_ep1_equals_torch_construction_bitwise: PASS
+[Rank 0]   top1_ep1_compiles_nothing_past_the_warm_up: PASS
+[Rank 0]   warm_up_compiles_are_counted: PASS
+[Rank 0]   counting_sort_takes_no_pinned_host_memory: PASS
+[Rank 0]   pinned_host_requests_are_counted: PASS
+[Rank 0]   lazy_loads_are_reported: PASS
+[Rank 0]   sort_and_gathers_load_no_kernel_past_the_warm_up: PASS
+[Rank 0]   grouped_gemm_lazy_loads_are_reported: PASS
+[Rank 0]   grouped_gemm_tile_switch_loads_read_as_large: PASS
+[Rank 0]   grouped_gemm_sweeps_run_both_tiles: PASS
+[Rank 0]   grouped_gemm_loads_no_kernel_past_the_warm_up: PASS
+[Rank 0]   expert_compute_loads_no_kernel_past_its_first_receive: PASS
+[Rank 0]   loop_runs_the_loop: PASS
+[Rank 0]   loop_every_expert_received: PASS
+[Rank 0]   loop_sync_free: PASS
+[Rank 0]   loop_where_loop_is_deterministic: PASS
+[Rank 0]   loop_equals_where_loop_bitwise: PASS
+[Rank 0]   loop_where_loop_trips_the_detector: PASS
+[Rank 0] 
+RESULT: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"ep1_runs_the_counting_sort": true, "ep1_sort_equals_torch_construction_bitwise": true, "ep1_offsets_match_reference": true, "ep1_every_slot_lands_in_an_expert": true, "ep1_sorted_index_covers_every_slot": true, "ep1_sorted_weights_cover_every_slot": true, "ep4_padding_present": true, "ep4_sort_equals_nonzero_sort_bitwise": true, "ep4_runs_the_counting_sort": true, "ep4_nonzero_sort_trips_the_detector": true, "gpt_oss_ep8_sync_free": true, "gpt_oss_ep8_equals_torch_construction_bitwise": true, "gpt_oss_ep8_compiles_nothing_past_the_warm_up": t
+rc=0
 ==================== FALLBACK / WARNING GREP
-/tmp/p1-logs/kernels_test_head_norm_rotary.log:29:12/05/2026 15:22:38 - WARNING - halo.models.families.gemma4 - Gemma4TextDecoderLayer runs upstream's forward where the layer is dense or takes per-layer inputs, a layout the sandwich kernels do not cover
+/tmp/p1-logs/kernels_test_head_norm_rotary.log:31:12/06/2026 16:56:34 - WARNING - halo.models.families.gemma4 - Gemma4TextDecoderLayer runs upstream's forward where the layer is dense or takes per-layer inputs, a layout the sandwich kernels do not cover
+/tmp/p1-logs/kernels_test_index_gather.log:14:12/06/2026 16:51:07 - WARNING - halo.models.families.gemma4 - Gemma4TextRouter runs upstream's norm and scale where router.norm runs Gemma4RMSNorm's own arithmetic, not torch's fused weightless RMSNorm (use_liger_kernel), which the router input kernel re
+/tmp/p1-logs/kernels_test_index_gather.log:16:12/06/2026 16:51:08 - WARNING - halo.kernels.index_gather - The index-gather backward's torch.float32 bits differ from torch's on cuda:0 for 96 entries: that gather keeps torch's backward, exact and slower.
+/tmp/p1-logs/kernels_test_rms_norm_weight_grad.log:15:12/06/2026 16:54:12 - WARNING - halo.kernels.rms_norm_weight_grad - The RMSNorm weight-gradient kernel's torch.float32 bits differ from torch's on cuda:0 at width 384: those norms keep torch's weight-gradient kernel, exact and slower.
+/tmp/p1-logs/kernels_test_router_input_norm.log:14:12/06/2026 16:51:49 - WARNING - halo.models.families.gemma4 - Gemma4TextRouter runs upstream's norm and scale on the 1 routers of this form: the router input kernel's output differs from upstream's on cuda:0 in torch.bfloat16 at width 2816. Training
+/tmp/p1-logs/kernels_test_tensor_norms.log:13:12/06/2026 16:51:17 - WARNING - halo.kernels.tensor_norms - The tensor-norm kernels differ from torch._foreach_norm's bits on NVIDIA B300 SXM6 AC, so the gradient clip takes torch's per-chunk launches (about 3x the GPU time on B300).
 ==================== SUMMARY
-tanh_exhaustive: EXHAUSTIVE_TANH PASS rc=0
-optimizers/test_ep_grad_divide_fold: rc=0 pass=4 fail=0
-optimizers/test_adamw_bf16: rc=0 pass=40 fail=0
-kernels/test_causal_matmul_attention: rc=0 pass=21 fail=0
-kernels/test_gemma4_warm_up: rc=0 pass=3 fail=0
-kernels/test_score_softmax: rc=0 pass=15 fail=0
-kernels/test_softcapped_cross_entropy: rc=0 pass=9 fail=0
-kernels/test_head_norm_rotary: rc=0 pass=27 fail=0
-kernels/test_sandwich_norms: rc=0 pass=13 fail=0
-kernels/test_sdpa_flex_sliding: rc=0 pass=47 fail=0
-kernels/test_short_sliding_attention: rc=0 pass=11 fail=0
-[p1 +521s] DONE
+kernels/test_tensor_norms: rc=0 pass=9 fail=0 __HALO_TEST_RESULT__ {"status": "pass"
+kernels/test_rms_norm_weight_grad: rc=0 pass=15 fail=0 __HALO_TEST_RESULT__ {"status": "pass"
+kernels/test_index_gather: rc=0 pass=13 fail=0 __HALO_TEST_RESULT__ {"status": "pass"
+kernels/test_router_input_norm: rc=0 pass=11 fail=0 __HALO_TEST_RESULT__ {"status": "pass"
+kernels/test_sandwich_norms: rc=0 pass=15 fail=0 __HALO_TEST_RESULT__ {"status": "pass"
+kernels/test_head_norm_rotary: rc=0 pass=29 fail=0 __HALO_TEST_RESULT__ {"status": "pass"
+kernels/test_gemma4_warm_up: rc=0 pass=3 fail=0 __HALO_TEST_RESULT__ {"status": "pass"
+kernels/test_short_sliding_attention: rc=0 pass=11 fail=0 __HALO_TEST_RESULT__ {"status": "pass"
+kernels/test_moe_permute: rc=0 pass=35 fail=0 __HALO_TEST_RESULT__ {"status": "pass"
+parallelism/ep/test_ep_sort_sync_free: rc=0 pass=63 fail=0 __HALO_TEST_RESULT__ {"status": "pass"
+[p1 +811s] DONE
 [runner] job rc=0
 [runner] volume halo-cache committed
-[runner] CONTAINER_END epoch=1796484453 body_seconds=530 rc=0
-[local] done 2026-12-05 16:27:32 wall=539s
+[runner] CONTAINER_END epoch=1796576657 body_seconds=824 rc=0
+[local] done 2026-12-06 18:04:17 wall=843s

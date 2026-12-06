@@ -1,0 +1,48 @@
+[compare] scratch root /tmp/ref (from --root)
+[compare] gemma4-26b-a4b-sft-ep2: 18 measured launches, up to 18 largest-batch probes and 2 discarded warm-up launches, each a model load and 25 steps. A launch an earlier run of the same base, head and kit finished is read back.
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 1 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/4096x1
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 2 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/4096x2
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 4 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/4096x4
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 8 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/4096x8
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 6 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/4096x6
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 5 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/4096x5
+[compare] seq 4k, batch max: the base fits batch 5
+[compare] gemma4-26b-a4b-sft-ep2 seq 2k, batch 1 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/2048x1
+[compare] gemma4-26b-a4b-sft-ep2 seq 2k, batch 2 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/2048x2
+[compare] gemma4-26b-a4b-sft-ep2 seq 2k, batch 4 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/2048x4
+[compare] gemma4-26b-a4b-sft-ep2 seq 2k, batch 8 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/2048x8
+[compare] gemma4-26b-a4b-sft-ep2 seq 2k, batch 16 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/2048x16
+[compare] gemma4-26b-a4b-sft-ep2 seq 2k, batch 12 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/2048x12
+[compare] seq 2k, batch max: the base fits batch 8
+[compare] gemma4-26b-a4b-sft-ep2 seq 8k, batch 1 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/8192x1
+[compare] gemma4-26b-a4b-sft-ep2 seq 8k, batch 2 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/8192x2
+[compare] gemma4-26b-a4b-sft-ep2 seq 8k, batch 4 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/8192x4
+[compare] gemma4-26b-a4b-sft-ep2 seq 8k, batch 3 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/max-batch/8192x3
+[compare] seq 8k, batch max: the base fits batch 2
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 5 head in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/4096x5/warm-up-head
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 5 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/4096x5/warm-up-base
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 5 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/4096x5/base-1
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 5 head in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/4096x5/head-1
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 5 head in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/4096x5/head-2
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 5 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/4096x5/base-2
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 5 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/4096x5/base-3
+[compare] gemma4-26b-a4b-sft-ep2 seq 4k, batch 5 head in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/4096x5/head-3
+[compare] gemma4-26b-a4b-sft-ep2 seq 2k, batch 8 head in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/2048x8/head-1
+[compare] gemma4-26b-a4b-sft-ep2 seq 2k, batch 8 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/2048x8/base-1
+[compare] gemma4-26b-a4b-sft-ep2 seq 2k, batch 8 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/2048x8/base-2
+[compare] gemma4-26b-a4b-sft-ep2 seq 2k, batch 8 head in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/2048x8/head-2
+[compare] gemma4-26b-a4b-sft-ep2 seq 2k, batch 8 head in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/2048x8/head-3
+[compare] gemma4-26b-a4b-sft-ep2 seq 2k, batch 8 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/2048x8/base-3
+[compare] gemma4-26b-a4b-sft-ep2 seq 8k, batch 2 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/8192x2/base-1
+[compare] gemma4-26b-a4b-sft-ep2 seq 8k, batch 2 head in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/8192x2/head-1
+[compare] gemma4-26b-a4b-sft-ep2 seq 8k, batch 2 head in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/8192x2/head-2
+[compare] gemma4-26b-a4b-sft-ep2 seq 8k, batch 2 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/8192x2/base-2
+[compare] gemma4-26b-a4b-sft-ep2 seq 8k, batch 2 base in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/8192x2/base-3
+[compare] gemma4-26b-a4b-sft-ep2 seq 8k, batch 2 head in /tmp/ref/results/gemma4-26b-a4b-sft-ep2/8192x2/head-3
+gemma4-26b-a4b-sft-ep2: base db5cca3f2f52, head 351b612fff85
+point                    base tokens/s/GPU   head tokens/s/GPU  speedup  base GiB  head GiB  checks
+seq 4k, batch 5                   10,300.2            23,151.8    2.248     261.9     223.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 2k, batch 8                   16,560.3            19,692.9    1.189     225.1     195.0  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 8k, batch 2                   11,326.4            22,588.5    1.994     225.2     195.0  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+gain (geometric mean over 3 of 3 points): 1.747 (+74.7%, 3 points outside noise)
+[compare] wrote /tmp/ref/results/gemma4-26b-a4b-sft-ep2/result.json
