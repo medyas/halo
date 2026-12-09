@@ -42,7 +42,7 @@ The kit run took two jobs. The first was stopped by its own time limit during th
 python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep2 --point 16384x1 --root /tmp/halo-ref
 ```
 
-2 GPUs, measured on B300; about 2 minutes per launch with the model already downloaded.
+Run it in the Halo 1.3.0 image, `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` (`whitehalo==1.3.0`), the release `base_commit` is on; the branch does not move to 1.3.1. 2 GPUs, measured on B300; about 2 minutes per launch with the model already downloaded.
 
 ## What it builds on
 
